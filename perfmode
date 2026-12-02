@@ -12,7 +12,7 @@
 #
 set -u
 
-VERSION="2.0.0"
+VERSION="2.0.1"
 STATE_FILE=/etc/perfmode/state
 OPTS=(cpu boost gpu aspm pci sata nvme usb bluetooth audio wifi wireplumber)
 # Las que se pueden cambiar en caliente (nvme necesita reinicio y queda fuera del modo cable/batería)
@@ -93,7 +93,15 @@ state_set() {
 }
 
 # ───────────────────────── Detección ─────────────────────────
-has_battery() { grep -qx Battery /sys/class/power_supply/*/type 2>/dev/null; }
+has_battery() {   # batería del equipo: se ignoran las de periféricos (scope=Device)
+  local d
+  for d in /sys/class/power_supply/*; do
+    [[ $(cat "$d/type" 2>/dev/null) == Battery ]] || continue
+    [[ $(cat "$d/scope" 2>/dev/null) == Device ]] && continue
+    return 0
+  done
+  return 1
+}
 detect_bootloader() {
   if   [[ -f /etc/default/limine ]]; then echo limine
   elif [[ -f /etc/default/grub   ]]; then echo grub
@@ -244,8 +252,11 @@ gpu_live() {
     if [[ $gr =~ ^[0-9]+$ && $mx =~ ^[0-9]+$ ]]; then
       if systemctl is-active --quiet perfmode-gpu.service; then
         if ((gr * 100 >= mx * 95)); then classes+=(max); else classes+=(other); fi
-      else classes+=(min); fi
-      detail+=("nvidia ${gr}/${mx} MHz")
+        detail+=("nvidia ${gr}/${mx} MHz (reloj fijado)")
+      else
+        classes+=(min)
+        detail+=("nvidia ${gr}/${mx} MHz (reloj adaptativo)")
+      fi
     fi
   fi
   for f in $(gpu_amd); do
@@ -473,9 +484,9 @@ audio_apply() {
              sys=$(modprobe -c 2>/dev/null | grep -E '^options snd_hda_intel' | grep -o 'power_save=[^ ]*' | tail -1 | cut -d= -f2)
              [[ -n $sys ]] && sys_write "$sys" "$AUD/power_save"
              sys=$(modprobe -c 2>/dev/null | grep -E '^options snd_hda_intel' | grep -o 'power_save_controller=[^ ]*' | tail -1 | cut -d= -f2)
-             [[ -n $sys ]] && sys_write "$sys" "$AUD/power_save_controller"
-             return 0 ;;
+             [[ -n $sys ]] && sys_write "$sys" "$AUD/power_save_controller" ;;
   esac
+  return 0
 }
 
 # ───────────────────────── Opción: wifi ─────────────────────────
@@ -940,7 +951,7 @@ ExecStart=$BIN ac-event
 [Install]
 WantedBy=multi-user.target suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
 EOF
-  printf 'SUBSYSTEM=="power_supply", ACTION=="change", ATTR{type}=="Mains|USB", RUN+="/usr/bin/systemctl start --no-block perfmode-ac.service"\n' | write_root "$AC_RULE"
+  printf 'SUBSYSTEM=="power_supply", ACTION=="change", ATTR{type}!="Battery", RUN+="/usr/bin/systemctl start --no-block perfmode-ac.service"\n' | write_root "$AC_RULE"
   as_root systemctl daemon-reload
   as_root udevadm control --reload
   as_root systemctl enable perfmode-ac.service >/dev/null 2>&1
@@ -994,7 +1005,7 @@ cmd_export() {
     fi
   fi
   content=$(
-    echo "# perfmode config · exportado $(date +%F) desde $(hostname)"
+    echo "# perfmode config · exportado $(date +%F) desde ${HOSTNAME:-equipo}"
     echo "version=1"
     for o in "${OPTS[@]}"; do
       m=$(state_get "$o"); [[ -n $m ]] || continue
@@ -1012,13 +1023,13 @@ cmd_export() {
 cmd_import() {
   local file=${1:-} k v o plan=() hard="" ac="" acskip="" acbat=default acnot=1 ac_args=()
   [[ -r $file ]] || { err "uso: perfmode import <fichero> [--dry-run]"; exit 2; }
-  while IFS='=' read -r k v; do
+  while IFS='=' read -r k v || [[ -n $k ]]; do
     [[ -z $k || $k == \#* ]] && continue
     case $k in
       version) ;;
       opt.*) o=${k#opt.}
              if [[ " ${OPTS[*]} " == *" $o "* && ( $v == max || $v == min || $v == default ) ]]; then plan+=("$o=$v"); else warn "ignorado: $k=$v"; fi;;
-      harden) if [[ $v == max || $v == extra ]]; then hard=max; else warn "ignorado: $k=$v"; fi;;   # 'extra' (antiguo) = básico
+      harden) if [[ $v == max || $v == extra ]]; then hard=max; else warn "ignorado: $k=$v"; fi;;   # 'extra' (versión anterior) = básico
       ac) ac=$v;; ac.skip) acskip=$v;; ac.battery) acbat=$v;; ac.notify) acnot=$v;;
       *) warn "ignorado: $k";;
     esac
