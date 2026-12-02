@@ -1,4 +1,4 @@
-#!/usr/bin/env bash d
+#!/usr/bin/env bash
 #
 # perfmode — ajustes de energía/rendimiento (y hardening) para CachyOS, opción por opción.
 #
