@@ -7,10 +7,8 @@ perfmode harden on
 perfmode watch enable
 reboot
 
-
-
-perfmode status        # opciones en ✔ activo
-perfmode doctor        # no debe salir ningún ✘
-perfmode ac status     # solo en portátiles: modo cable/batería activo
-
 perfmode set scheduler=max
+
+perfmode status
+perfmode doctor
+perfmode ac status
