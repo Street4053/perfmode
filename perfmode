@@ -8,15 +8,18 @@
 #   default  quita lo que puso perfmode y deja que decida el sistema
 #
 # Perfiles rápidos: wired (todo max; en portátiles solo con cable) · battery (lo decide el sistema) · saver (todo min)
-# Extras: --dry-run (simular) · export/import · autocompletado fish · modo cable/batería automático
+# Extras: --dry-run · export/import · autocompletado fish · modo cable/batería · doctor · vigilante (deriva y temperatura)
+#         coste (vatios) · registro/deshacer · status --json · accesos directos de escritorio
+#         modo juego (perfmode run) · perfiles con nombre · snapshots de Btrfs · benchmark
+#         planificador sched-ext (scx_lavd): solo con "set scheduler=…" o "--only scheduler"; no entra en los perfiles
 #
 set -u
 
-VERSION="2.0.1"
+VERSION="3.2.0"
 STATE_FILE=/etc/perfmode/state
-OPTS=(cpu boost gpu aspm pci sata nvme usb bluetooth audio wifi wireplumber)
+OPTS=(cpu boost cstates gpu aspm pci sata nvme usb bluetooth audio wifi wireplumber scheduler)
 # Las que se pueden cambiar en caliente (nvme necesita reinicio y queda fuera del modo cable/batería)
-AC_OPTS=(cpu boost gpu aspm pci sata usb bluetooth audio wifi wireplumber)
+AC_OPTS=(cpu boost cstates gpu aspm pci sata usb bluetooth audio wifi wireplumber)
 
 # ───────────────────────── Utilidades ─────────────────────────
 if [[ -t 1 ]]; then
@@ -32,6 +35,7 @@ have() { command -v "$1" >/dev/null 2>&1; }
 
 DRY=0            # 1 = simulación: no cambia nada
 ASSUME_YES=0
+KEEP_UNITS=0     # 1 = los cambios temporales (juego, vigilante) no borran los servicios de arranque de la CPU
 RUNTIME_ONLY=0   # 1 = no tocar el bootloader ni servicios de arranque (lo usa el modo cable/batería)
 CMDLINE_DIRTY=0
 NOTES=()
@@ -50,7 +54,9 @@ need_sudo() {
 }
 
 # Usuario "real" (para WirePlumber, que es un servicio de usuario)
-if [[ $EUID -eq 0 && -n ${SUDO_USER:-} ]]; then T_USER=$SUDO_USER; else T_USER=$(id -un); fi
+if   [[ $EUID -eq 0 && -n ${SUDO_USER:-}   ]]; then T_USER=$SUDO_USER
+elif [[ $EUID -eq 0 && -n ${PKEXEC_UID:-}  ]]; then T_USER=$(id -un "$PKEXEC_UID")   # lanzado con pkexec (accesos directos)
+else T_USER=$(id -un); fi
 T_HOME=$(getent passwd "$T_USER" | cut -d: -f6)
 T_UID=$(id -u "$T_USER")
 as_user_ro() {   # lecturas: se ejecutan siempre, también en simulación
@@ -175,7 +181,7 @@ cpu_live() {
 CPU_LOGIN="$T_HOME/.config/autostart/perfmode-cpu.desktop"
 cpu_login_entry() {  # modo perfil — re-aplica el perfil unos segundos después de iniciar sesión (PowerDevil/KDE lo restablece al entrar)
   local m=$1 prof=$2
-  if [[ $m == default ]] || ((RUNTIME_ONLY)) || [[ $T_USER == root ]]; then
+  if [[ $m == default ]] || ((RUNTIME_ONLY && !KEEP_UNITS)) || [[ $T_USER == root ]]; then
     [[ -e $CPU_LOGIN ]] && as_user rm -f "$CPU_LOGIN"
     return 0
   fi
@@ -193,7 +199,7 @@ EOF
 cpu_boot_unit() {  # modo perfil
   local m=$1 prof=$2 unit=/etc/systemd/system/perfmode-cpu.service ppc
   cpu_login_entry "$m" "$prof"
-  if [[ $m == default ]] || ((RUNTIME_ONLY)); then
+  if [[ $m == default ]] || ((RUNTIME_ONLY && !KEEP_UNITS)); then
     if [[ -e $unit ]]; then
       as_root systemctl disable perfmode-cpu.service >/dev/null 2>&1
       remove_root "$unit"; as_root systemctl daemon-reload
@@ -287,6 +293,41 @@ boost_apply() {
   fi
 }
 
+# ───────────────────────── Opción: cstates (estados de reposo de la CPU) ─────────────────────────
+CS=/sys/devices/system/cpu/cpu0/cpuidle
+cstates_deep() {   # números de los estados profundos (latencia de salida > 50 µs)
+  local d lat
+  for d in "$CS"/state*; do
+    [[ -r $d/latency ]] || continue
+    lat=$(<"$d/latency")
+    ((lat > 50)) && echo "${d##*state}"
+  done
+  return 0
+}
+cstates_avail() { [[ -n $(cstates_deep) ]] || { NA="sin estados de reposo profundos (cpuidle)"; return 1; }; }
+cstates_live() {
+  local n tot=0 dis=0 c=other st=""
+  for n in $(cstates_deep); do
+    tot=$((tot+1)); st+=" C$n"
+    [[ $(<"$CS/state$n/disable") == 1 ]] && dis=$((dis+1))
+  done
+  ((dis == tot)) && c=max
+  ((dis == 0)) && c=min
+  echo "$c|estados profundos desactivados: $dis/$tot (estados:$st)"
+}
+cstates_apply() {
+  local m=$1 n v conf=/etc/tmpfiles.d/99-perfmode-cstates.conf files=()
+  if [[ $m == max ]]; then
+    v=1
+    for n in $(cstates_deep); do echo "w /sys/devices/system/cpu/cpu*/cpuidle/state$n/disable - - - - 1"; done | write_root "$conf"
+    NOTES+=("cstates: sin estados de reposo profundos sube el consumo en reposo y la temperatura (y puede restar algo de turbo); es el ajuste más agresivo")
+  else
+    v=0; remove_root "$conf"
+  fi
+  for n in $(cstates_deep); do files+=(/sys/devices/system/cpu/cpu*/cpuidle/state"$n"/disable); done
+  sys_write_all "$v" "${files[@]}"
+}
+
 # ───────────────────────── Opción: gpu ─────────────────────────
 GPU_UNIT=/etc/systemd/system/perfmode-gpu.service
 GPU_AMD_GLOB="/sys/class/drm/card*/device/power_dpm_force_performance_level"
@@ -317,14 +358,28 @@ gpu_live() {
   for c in "${classes[@]}"; do [[ $c == "$first" ]] || { first=other; break; }; done
   echo "$first|${detail[*]:-n/d}"
 }
+gpu_pl() {   # imprime "max default" (W) si la GPU permite cambiar el límite de potencia
+  local pmax pdef
+  pmax=$(nvidia-smi --query-gpu=power.max_limit --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ')
+  pdef=$(nvidia-smi --query-gpu=power.default_limit --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ')
+  [[ $pmax =~ ^[0-9]+(\.[0-9]+)?$ && $pdef =~ ^[0-9]+(\.[0-9]+)?$ ]] || return 1
+  echo "${pmax%.*} ${pdef%.*}"
+}
 gpu_nv_apply() {
-  local m=$1 nv mx
+  local m=$1 nv mx pl pmax="" pdef="" plstart="" plstop=""
   nv=$(command -v nvidia-smi)
   if [[ $m == max ]]; then
     mx=$(nvidia-smi --query-gpu=clocks.max.gr --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ')
     [[ $mx =~ ^[0-9]+$ ]] || { warn "gpu: no se pudo leer el reloj máximo de la GPU"; return 1; }
     if ! as_root "$nv" -lgc "$mx,$mx" >/dev/null 2>&1; then
       warn "gpu: esta GPU o driver no admite bloquear el reloj (nvidia-smi -lgc)"; return 1
+    fi
+    if pl=$(gpu_pl); then       # además, límite de potencia al máximo si la tarjeta lo permite
+      read -r pmax pdef <<<"$pl"
+      if ((pmax > pdef)); then
+        plstart="ExecStart=-$nv -pl $pmax"; plstop="ExecStop=-$nv -pl $pdef"
+        as_root "$nv" -pl "$pmax" >/dev/null 2>&1
+      fi
     fi
     write_root "$GPU_UNIT" <<EOF
 [Unit]
@@ -336,7 +391,9 @@ Type=oneshot
 RemainAfterExit=yes
 ExecStart=-$nv -pm 1
 ExecStart=$nv -lgc $mx,$mx
+$plstart
 ExecStop=-$nv -rgc
+$plstop
 
 [Install]
 WantedBy=multi-user.target
@@ -346,6 +403,7 @@ EOF
   else
     if [[ -e $GPU_UNIT ]]; then as_root systemctl disable --now perfmode-gpu.service >/dev/null 2>&1; fi
     as_root "$nv" -rgc >/dev/null 2>&1
+    if pl=$(gpu_pl); then read -r pmax pdef <<<"$pl"; as_root "$nv" -pl "$pdef" >/dev/null 2>&1; fi
     remove_root "$GPU_UNIT"; as_root systemctl daemon-reload
   fi
   return 0
@@ -621,11 +679,93 @@ EOF
   as_user systemctl --user restart wireplumber 2>/dev/null || warn "wireplumber: no se pudo reiniciar; reinicia sesión"
 }
 
+# ───────────────────────── Opción: scheduler (sched-ext / scx_lavd) ─────────────────────────
+# max = scx_lavd --performance (juegos) · min = scx_lavd --powersave · default = planificador del kernel.
+# No entra en los perfiles (wired/saver) ni en el modo cable/batería: solo con 'set scheduler=…' o '--only scheduler'.
+SCX_UNIT=/etc/systemd/system/perfmode-scx.service
+SCX_MARK=/etc/perfmode/scx-disabled
+scheduler_avail() {
+  [[ -d /sys/kernel/sched_ext ]] || { NA="el kernel no tiene sched_ext (usa un kernel CachyOS)"; return 1; }
+  have scx_lavd || { NA="falta scx_lavd (paquete scx-scheds)"; return 1; }
+}
+scx_state() { cat /sys/kernel/sched_ext/state 2>/dev/null; }
+scx_args()  { ps -eo args= 2>/dev/null | grep -E '^(/usr/bin/)?scx_[a-z_]+' | grep -v scx_loader | head -1; }
+scheduler_live() {
+  local st ops args c=other
+  st=$(scx_state)
+  if [[ $st != enabled ]]; then echo "other|planificador del kernel (sched_ext ${st:-desactivado})"; return; fi
+  ops=$(cat /sys/kernel/sched_ext/root/ops 2>/dev/null); args=$(scx_args)
+  if [[ $args == *scx_lavd* ]]; then
+    case $args in *--performance*) c=max;; *--powersave*) c=min;; esac
+  fi
+  echo "$c|sched_ext activo: ${ops:-?}${args:+ ($args)}"
+}
+scx_release_others() {   # otros servicios scx (scx.service, scx_loader.service) chocarían: se paran y se recuerdan
+  local svc en act rec=""
+  for svc in scx.service scx_loader.service; do
+    en=disabled; act=inactive
+    systemctl is-enabled --quiet "$svc" 2>/dev/null && en=enabled
+    systemctl is-active  --quiet "$svc" 2>/dev/null && act=active
+    [[ $en == enabled || $act == active ]] || continue
+    rec+="$svc $en $act"$'\n'
+    as_root systemctl disable --now "$svc" >/dev/null 2>&1
+  done
+  [[ -n $rec && ! -e $SCX_MARK ]] && printf '%s' "$rec" | write_root "$SCX_MARK"
+  return 0
+}
+scx_off() {
+  local svc en act
+  as_root systemctl disable --now perfmode-scx.service >/dev/null 2>&1
+  remove_root "$SCX_UNIT"; as_root systemctl daemon-reload
+  if [[ -r $SCX_MARK ]]; then
+    while read -r svc en act; do
+      [[ -n $svc ]] || continue
+      [[ $en == enabled ]] && as_root systemctl enable "$svc" >/dev/null 2>&1
+      [[ $act == active ]] && as_root systemctl start "$svc" >/dev/null 2>&1
+    done <"$SCX_MARK"
+    remove_root "$SCX_MARK"
+  fi
+  return 0
+}
+scx_wait_enabled() { local i; for i in 1 2 3 4 5 6 7 8 9 10; do [[ $(scx_state) == enabled ]] && return 0; sleep 0.5; done; return 1; }
+scheduler_apply() {
+  local m=$1 flag lavd
+  case $m in max) flag=--performance;; min) flag=--powersave;; default) scx_off; return 0;; esac
+  lavd=$(command -v scx_lavd)
+  scx_release_others
+  write_root "$SCX_UNIT" <<EOF
+[Unit]
+Description=perfmode: planificador sched-ext (scx_lavd $flag)
+ConditionPathExists=/sys/kernel/sched_ext
+
+[Service]
+Type=simple
+ExecStart=$lavd $flag
+KillSignal=SIGINT
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  as_root systemctl daemon-reload
+  as_root systemctl enable perfmode-scx.service >/dev/null 2>&1
+  as_root systemctl restart perfmode-scx.service >/dev/null 2>&1
+  ((DRY)) && return 0
+  if ! scx_wait_enabled; then
+    err "scheduler: scx_lavd no llegó a activarse. Últimas líneas del servicio:"
+    journalctl -u perfmode-scx.service -n 6 --no-pager -q 2>/dev/null | sed 's/^/    /' >&2
+    scx_off; return 1
+  fi
+  return 0
+}
+
 # ───────────────────────── Descripciones ─────────────────────────
 declare -A DMAX=(
   [cpu]="governor/EPP performance (ppd: performance) + se reaplica en cada arranque"
   [boost]="turbo/boost de la CPU activado"
-  [gpu]="NVIDIA: reloj fijo al máximo (nvidia-smi -lgc) · AMD: dpm high"
+  [cstates]="sin estados de reposo profundos de la CPU (respuesta más rápida; el más agresivo: más consumo y calor)"
+  [gpu]="NVIDIA: reloj fijo al máximo (-lgc) + límite de potencia al máximo si lo permite · AMD: dpm high"
   [aspm]="ASPM policy=performance (enlaces PCIe sin ahorro)"
   [pci]="runtime PM de todos los dispositivos PCI en 'on' (no se duermen)"
   [sata]="ALPM max_performance"
@@ -634,10 +774,12 @@ declare -A DMAX=(
   [bluetooth]="btusb sin autosuspend (evita cortes de audio)"
   [audio]="snd_hda_intel power_save=0"
   [wifi]="NetworkManager wifi.powersave=2 (ahorro Wi-Fi off)"
-  [wireplumber]="no suspender nodos ALSA (sin delay al reproducir)")
+  [wireplumber]="no suspender nodos ALSA (sin delay al reproducir)"
+  [scheduler]="sched-ext: scx_lavd --performance (juegos) · solo con 'set scheduler=max', no entra en los perfiles")
 declare -A DMIN=(
   [cpu]="ppd: power-saver / governor powersave"
   [boost]="turbo desactivado (menos calor y consumo)"
+  [cstates]="todos los estados de reposo activados (valor por defecto)"
   [gpu]="NVIDIA: reloj adaptativo del driver · AMD: dpm low"
   [aspm]="ASPM policy=powersave"
   [pci]="runtime PM en 'auto' (excepto GPU)"
@@ -647,7 +789,8 @@ declare -A DMIN=(
   [bluetooth]="btusb con autosuspend"
   [audio]="power_save=1 + power_save_controller=Y"
   [wifi]="NetworkManager wifi.powersave=3 (ahorro Wi-Fi on)"
-  [wireplumber]="suspensión estándar (~5 s)")
+  [wireplumber]="suspensión estándar (~5 s)"
+  [scheduler]="sched-ext: scx_lavd --powersave · default = planificador del kernel")
 
 # ───────────────────────── Estado / verificación ─────────────────────────
 status_one() {
@@ -698,6 +841,9 @@ cmd_status() {
     printf '%s\n' "${D}Sugerido: perfmode apply wired${N}"
   fi
   ac_is_enabled && printf '%s\n' "${D}Modo cable/batería: activo (alimentación ahora: $(ac_online && echo cable || echo batería))${N}"
+  watch_enabled && printf '%s\n' "${D}Vigilante: activo (perfmode watch status)${N}"
+  l=$(profile_label); [[ -n $l ]] && printf '%s\n' "${D}Perfil guardado activo: $l${N}"
+  [[ -r $GAME_SAVED && -n $(game_alive) ]] && printf '%s\n' "${Y}Modo juego en marcha${N} (los ajustes vuelven solos al cerrar el programa)"
   echo
   for o in "${OPTS[@]}"; do status_one "$o"; done
   harden_status
@@ -724,19 +870,22 @@ cmd_list() {
 
 # ───────────────────────── Aplicar ─────────────────────────
 apply_opt() {
-  local o=$1 m=$2; NA=""
+  local o=$1 m=$2 old; NA=""
   if ! "${o}_avail"; then warn "$o: no disponible ($NA)"; return 0; fi
+  old=$(state_get "$o"); old=${old:-default}
   info "$o → $m"
-  if "${o}_apply" "$m"; then state_set "$o" "$m"; else err "$o: no se pudo aplicar"; fi
+  if "${o}_apply" "$m"; then state_set "$o" "$m"; hist_add "$o" "$old" "$m"; else err "$o: no se pudo aplicar"; fi
 }
 
 run_plan() {
   local it o n touched=()
   need_sudo
-  CMDLINE_DIRTY=0; NOTES=()
+  [[ -n ${SNAP_DESC:-} ]] && snap_pre "$SNAP_DESC"
+  CMDLINE_DIRTY=0; NOTES=(); BATCH=$(date +%s)
   for it in "$@"; do apply_opt "${it%%=*}" "${it##*=}"; touched+=("${it%%=*}"); done
   ((CMDLINE_DIRTY)) && bootloader_refresh
-  if ((DRY)); then echo; info "Simulación completada: no se ha cambiado nada."; return 0; fi
+  if ((DRY)); then echo; info "Simulación completada: no se ha cambiado nada."; SNAP_DESC=""; return 0; fi
+  snap_post "${SNAP_DESC:-perfmode} (después)"; SNAP_DESC=""
   echo; info "Comprobación:"
   for o in "${touched[@]}"; do status_one "$o"; done
   for n in "${NOTES[@]}"; do warn "$n"; done
@@ -774,7 +923,10 @@ cmd_apply() {
     done
     info "Equipo con batería: máximo con el cable conectado, predeterminado al desconectarlo."
     info "(nvme no entra: cambia con parámetros del kernel y requiere reinicio. Para máximo fijo: --no-ac)"
+    snap_pre "perfmode: apply $prof (modo cable/batería)"
     ac_enable --skip "${acskip%,}"
+    snap_post "perfmode: apply $prof (después)"
+    ((DRY)) || state_set profile default
     return
   fi
 
@@ -783,13 +935,16 @@ cmd_apply() {
 
   local plan=()
   for o in "${OPTS[@]}"; do
+    [[ $o == scheduler && ,$only, != *,scheduler,* ]] && continue      # el planificador solo se cambia a petición
     [[ -n $only && ,$only, != *,$o,* ]] && continue
     [[ -n $skip && ,$skip, == *,$o,* ]] && continue
     plan+=("$o=$mode")
   done
   ((${#plan[@]})) || { err "no hay opciones que aplicar"; exit 2; }
   info "Perfil: $prof (modo $mode, fijo)"
+  SNAP_DESC="perfmode: apply $prof"
   run_plan "${plan[@]}"
+  ((DRY)) || state_set profile default
 }
 
 cmd_set() {
@@ -806,13 +961,16 @@ cmd_set() {
 }
 
 cmd_reset() {
-  confirm "¿Dejar TODO predeterminado? (quita ajustes de rendimiento, modo cable/batería y hardening de perfmode)" || exit 0
+  confirm "¿Dejar TODO predeterminado? (quita ajustes de rendimiento, modo cable/batería, vigilante y hardening de perfmode)" || exit 0
   need_sudo
   if ac_is_enabled; then ac_disable quiet; fi
+  [[ -r $GAME_SAVED ]] && as_root "$BIN" game-restore
   mapfile -t plan < <(plan_all default)
+  SNAP_DESC="perfmode: default (todo predeterminado)"
   run_plan "${plan[@]}"
   [[ -e $HARDEN_FILE ]] && harden_disable
-  remove_root "$STATE_FILE"; remove_root "$AC_CONF"; as_root rmdir /etc/perfmode 2>/dev/null
+  watch_enabled && watch_disable
+  remove_root "$STATE_FILE"; remove_root "$AC_CONF"; remove_root "$HIST"; as_root rmdir /etc/perfmode 2>/dev/null
   if [[ -n $(legacy_found) ]]; then
     echo; warn "Quedan ajustes manuales anteriores que perfmode no gestiona."
     cmd_clean_legacy quiet
@@ -919,7 +1077,8 @@ cmd_harden() {
 AC_CONF=/etc/perfmode/ac.conf
 AC_UNIT=/etc/systemd/system/perfmode-ac.service
 AC_RULE=/etc/udev/rules.d/99-perfmode-ac.rules
-BIN=/usr/local/bin/perfmode
+SELF=$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null)
+case $SELF in /usr/bin/perfmode|/usr/local/bin/perfmode) BIN=$SELF;; *) BIN=/usr/local/bin/perfmode;; esac
 
 ac_online() {
   local d t found=0
@@ -945,8 +1104,12 @@ pick_target_user() {  # cuando corre como servicio (root sin SUDO_USER)
 notify_user() {  # título cuerpo
   have notify-send || return 0
   [[ -S /run/user/$T_UID/bus ]] || return 0
-  runuser -u "$T_USER" -- env DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$T_UID/bus" \
+  if [[ $EUID -eq 0 ]]; then
+    runuser -u "$T_USER" -- env DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$T_UID/bus" \
+      notify-send -a perfmode -i battery "$1" "$2" >/dev/null 2>&1
+  else
     notify-send -a perfmode -i battery "$1" "$2" >/dev/null 2>&1
+  fi
   return 0
 }
 
@@ -962,6 +1125,7 @@ cmd_ac_event() {
     info "Alimentación: $(ac_online && echo 'cable conectado' || echo 'batería') → modo $mode"
     for o in "${AC_OPTS[@]}"; do
       [[ ,$SKIP, == *,$o,* ]] && continue
+      [[ -e /var/lib/perfmode/relaxed ]] && grep -q "^$o " /var/lib/perfmode/relaxed && continue   # relajado por temperatura
       NA=""; "${o}_avail" || continue
       cur=$(state_get "$o"); cur=${cur:-default}
       if [[ $cur == "$mode" ]]; then
@@ -1074,6 +1238,10 @@ cmd_export() {
     done
     h=$(state_get hardening); [[ -n $h ]] && echo "harden=$h"
     if ((acon)); then echo "ac=on"; echo "ac.skip=$skipl"; echo "ac.battery=$bat"; echo "ac.notify=$nt"; fi
+    if watch_enabled && [[ -r $WATCH_CONF ]]; then
+      ( TEMP_LIMIT=90; ON_HOT=notify; REAPPLY=1; NOTIFY=1; source "$WATCH_CONF"
+        echo "watch=on"; echo "watch.temp=$TEMP_LIMIT"; echo "watch.onhot=$ON_HOT"; echo "watch.reapply=$REAPPLY"; echo "watch.notify=$NOTIFY" )
+    fi
   )
   if [[ $out == - ]]; then printf '%s\n' "$content"
   else printf '%s\n' "$content" >"$out"; ok "Configuración exportada a $out"; fi
@@ -1081,6 +1249,8 @@ cmd_export() {
 
 cmd_import() {
   local file=${1:-} k v o plan=() hard="" ac="" acskip="" acbat=default acnot=1 ac_args=()
+  local watch="" wtemp=90 wonhot=notify wreapply=1 wnotify=1 w_args=()
+  local exact=0; [[ ${2:-} == --exact ]] && exact=1
   [[ -r $file ]] || { err "uso: perfmode import <fichero> [--dry-run]"; exit 2; }
   while IFS='=' read -r k v || [[ -n $k ]]; do
     [[ -z $k || $k == \#* ]] && continue
@@ -1090,6 +1260,7 @@ cmd_import() {
              if [[ " ${OPTS[*]} " == *" $o "* && ( $v == max || $v == min || $v == default ) ]]; then plan+=("$o=$v"); else warn "ignorado: $k=$v"; fi;;
       harden) if [[ $v == max || $v == extra ]]; then hard=max; else warn "ignorado: $k=$v"; fi;;   # 'extra' (versión anterior) = básico
       ac) ac=$v;; ac.skip) acskip=$v;; ac.battery) acbat=$v;; ac.notify) acnot=$v;;
+      watch) watch=$v;; watch.temp) wtemp=$v;; watch.onhot) wonhot=$v;; watch.reapply) wreapply=$v;; watch.notify) wnotify=$v;;
       *) warn "ignorado: $k";;
     esac
   done <"$file"
@@ -1107,16 +1278,31 @@ cmd_import() {
     fi
   fi
 
+  if ((exact)); then      # perfil con nombre: lo que no menciona vuelve a predeterminado
+    for o in "${OPTS[@]}"; do
+      [[ " ${plan[*]} " == *" $o="* ]] && continue
+      if [[ $ac == on ]] && has_battery && [[ " ${AC_OPTS[*]} " == *" $o "* && ,$acskip, != *,$o,* ]]; then continue; fi
+      NA=""; "${o}_avail" || continue
+      [[ -z $(state_get "$o") ]] && continue
+      plan+=("$o=default")
+    done
+  fi
+  SNAP_DESC=${SNAP_DESC:-"perfmode: import $(basename "$file")"}
   info "Se importará desde $file:"
   ((${#plan[@]})) && printf '    %s\n' "${plan[@]}"
   [[ $ac == on ]] && has_battery && echo "    modo cable/batería (omitidas: ${acskip:-ninguna}, en batería: $acbat)"
   [[ -n $hard ]] && echo "    hardening"
+  if [[ $watch == on ]]; then
+    w_args=(--temp "$wtemp" --on-hot "$wonhot"); [[ $wreapply == 0 ]] && w_args+=(--no-reapply); [[ $wnotify == 0 ]] && w_args+=(--no-notify)
+    echo "    vigilante (límite ${wtemp}°C, al superarlo: $wonhot)"
+  fi
   confirm "¿Aplicar?" || exit 0
 
   if [[ $ac != on ]] && ac_is_enabled; then info "El fichero no usa modo cable/batería: lo desactivo."; ac_disable quiet; fi
   ((${#plan[@]})) && run_plan "${plan[@]}"
   [[ $ac == on ]] && has_battery && ac_enable "${ac_args[@]}"
   [[ -n $hard ]] && harden_enable
+  [[ $watch == on ]] && watch_enable "${w_args[@]}"
   return 0
 }
 
@@ -1140,6 +1326,25 @@ complete -c perfmode -n __fish_use_subcommand -a export        -d 'Exportar la c
 complete -c perfmode -n __fish_use_subcommand -a import        -d 'Importar una configuración'
 complete -c perfmode -n __fish_use_subcommand -a clean-legacy  -d 'Quitar ajustes manuales antiguos'
 complete -c perfmode -n __fish_use_subcommand -a completions   -d 'Autocompletado'
+complete -c perfmode -n __fish_use_subcommand -a run           -d 'Modo juego: máximo mientras corre un programa'
+complete -c perfmode -n __fish_use_subcommand -a profile       -d 'Perfiles con nombre'
+complete -c perfmode -n __fish_use_subcommand -a snapshot      -d 'Snapshots de Btrfs antes de cambios grandes'
+complete -c perfmode -n __fish_use_subcommand -a bench         -d 'Benchmark: tus ajustes frente a predeterminado'
+complete -c perfmode -n __fish_use_subcommand -a doctor        -d 'Detecta problemas y conflictos'
+complete -c perfmode -n __fish_use_subcommand -a watch         -d 'Vigilante: deriva y temperatura'
+complete -c perfmode -n __fish_use_subcommand -a cost          -d 'Mide cuántos vatios cuesta el modo máximo'
+complete -c perfmode -n __fish_use_subcommand -a log           -d 'Registro de cambios'
+complete -c perfmode -n __fish_use_subcommand -a undo          -d 'Deshace el último cambio'
+complete -c perfmode -n __fish_use_subcommand -a shortcuts     -d 'Accesos directos de escritorio'
+complete -c perfmode -s y -l yes -d 'No preguntar'
+complete -c perfmode -n '__fish_seen_subcommand_from status' -l json -d 'Salida en JSON'
+complete -c perfmode -n '__fish_seen_subcommand_from watch' -a 'enable disable status'
+complete -c perfmode -n '__fish_seen_subcommand_from watch' -l temp -x -d 'Límite de temperatura (°C)'
+complete -c perfmode -n '__fish_seen_subcommand_from watch' -l on-hot -x -a 'notify relax' -d 'Qué hacer al superar el límite'
+complete -c perfmode -n '__fish_seen_subcommand_from watch' -l no-reapply -d 'No reaplicar ajustes deshechos'
+complete -c perfmode -n '__fish_seen_subcommand_from watch' -l no-notify -d 'Sin avisos de escritorio'
+complete -c perfmode -n '__fish_seen_subcommand_from cost' -l compare -d 'Comparar con todo predeterminado'
+complete -c perfmode -n '__fish_seen_subcommand_from shortcuts' -a 'install remove'
 complete -c perfmode -n '__fish_seen_subcommand_from apply' -a 'wired battery saver auto'
 complete -c perfmode -n '__fish_seen_subcommand_from apply' -l only  -x -a '$opts' -d 'Solo estas opciones (separadas por comas)'
 complete -c perfmode -n '__fish_seen_subcommand_from apply' -l skip  -x -a '$opts' -d 'Omitir estas opciones'
@@ -1151,6 +1356,19 @@ complete -c perfmode -n '__fish_seen_subcommand_from ac' -l battery -x -a 'defau
 complete -c perfmode -n '__fish_seen_subcommand_from ac' -l no-notify -d 'Sin avisos de escritorio'
 complete -c perfmode -n '__fish_seen_subcommand_from harden' -a 'on off status'
 complete -c perfmode -n '__fish_seen_subcommand_from completions' -a 'fish install'
+complete -c perfmode -n '__fish_seen_subcommand_from run' -l scheduler -d 'Incluye el planificador scx_lavd'
+complete -c perfmode -n '__fish_seen_subcommand_from run' -l profile -x -a '(perfmode profile names 2>/dev/null)' -d 'Usa un perfil guardado en vez del máximo'
+complete -c perfmode -n '__fish_seen_subcommand_from run' -l only -x -a '$opts'
+complete -c perfmode -n '__fish_seen_subcommand_from run' -l skip -x -a '$opts'
+complete -c perfmode -n '__fish_seen_subcommand_from run' -l setup -d 'Permite el modo juego sin contraseña'
+complete -c perfmode -n '__fish_seen_subcommand_from run' -l unsetup -d 'Quita ese permiso'
+complete -c perfmode -n '__fish_seen_subcommand_from run' -l restore -d 'Restaura si quedó a medias'
+complete -c perfmode -n '__fish_seen_subcommand_from profile' -a 'save use list show delete'
+complete -c perfmode -n '__fish_seen_subcommand_from use show delete' -a '(perfmode profile names 2>/dev/null)'
+complete -c perfmode -n '__fish_seen_subcommand_from snapshot' -a 'status on off list now'
+complete -c perfmode -n '__fish_seen_subcommand_from bench' -l quick -d 'Más rápido, menos preciso'
+complete -c perfmode -n '__fish_seen_subcommand_from bench' -l no-disk -d 'Sin prueba de disco'
+complete -c perfmode -n '__fish_seen_subcommand_from bench' -l no-compare -d 'Solo medir, sin comparar'
 complete -c perfmode -n '__fish_seen_subcommand_from export import' -F
 EOF
 }
@@ -1166,6 +1384,947 @@ cmd_completions() {
   esac
 }
 
+# ───────────────────────── Historial, registro y deshacer ─────────────────────────
+HIST=/etc/perfmode/history
+BATCH=0
+hist_add() {   # opción antes después
+  ((DRY || RUNTIME_ONLY)) && return 0
+  [[ $2 == "$3" ]] && return 0
+  as_root install -d "$(dirname "$HIST")"
+  printf '%s|%s|%s|%s|%s\n' "$(date +%s)" "$BATCH" "$1" "$2" "$3" | as_root tee -a "$HIST" >/dev/null
+  if [[ -r $HIST ]] && (( $(wc -l <"$HIST") > 400 )); then
+    as_root sh -c 'tail -n 300 "$1" > "$1.tmp" && mv "$1.tmp" "$1"' _ "$HIST"
+  fi
+}
+cmd_log() {
+  local n=${1:-20} ts b o old new
+  [[ -r $HIST ]] || { info "Todavía no hay historial."; return 0; }
+  tail -n "$n" "$HIST" | while IFS='|' read -r ts b o old new; do
+    printf '  %s  %-12s %s → %s\n' "$(date -d "@$ts" '+%F %H:%M')" "$o" "$old" "$new"
+  done
+}
+cmd_undo() {
+  local last plan=() ts b o old new
+  [[ -r $HIST ]] || { err "No hay historial que deshacer."; exit 1; }
+  last=$(tail -n 1 "$HIST" | cut -d'|' -f2)
+  while IFS='|' read -r ts b o old new; do [[ $b == "$last" ]] && plan+=("$o=$old"); done <"$HIST"
+  ((${#plan[@]})) || { err "No hay nada que deshacer."; exit 1; }
+  info "Se deshará el último cambio:"; printf '    %s\n' "${plan[@]}"
+  ac_warn
+  confirm "¿Continuar?" || return 0
+  run_plan "${plan[@]}"
+}
+
+# ───────────────────────── Estado en JSON ─────────────────────────
+json_esc() { local s=$1; s=${s//\\/\\\\}; s=${s//\"/\\\"}; s=${s//$'\n'/ }; printf '%s' "$s"; }
+status_json() {
+  local o conf live detail first=1 act
+  printf '{\n  "version": "%s",\n  "battery": %s,\n  "bootloader": "%s",\n  "ac_mode": %s,\n  "watch": %s,\n  "options": [\n' \
+    "$VERSION" "$(has_battery && echo true || echo false)" "$(detect_bootloader)" \
+    "$(ac_is_enabled && echo true || echo false)" "$(watch_enabled && echo true || echo false)"
+  for o in "${OPTS[@]}"; do
+    NA=""; ((first)) || printf ',\n'; first=0
+    if ! "${o}_avail"; then printf '    {"name":"%s","available":false,"reason":"%s"}' "$o" "$(json_esc "$NA")"; continue; fi
+    conf=$(state_get "$o"); conf=${conf:-none}
+    IFS='|' read -r live detail <<<"$("${o}_live")"
+    act=false; [[ $conf != none && $conf == "$live" ]] && act=true
+    printf '    {"name":"%s","available":true,"configured":"%s","live":"%s","active":%s,"detail":"%s"}' \
+      "$o" "$conf" "$live" "$act" "$(json_esc "$detail")"
+  done
+  harden_check
+  conf=$(state_get hardening)
+  printf '\n  ],\n  "hardening": {"configured": %s, "ok": %s, "total": %s}\n}\n' \
+    "$([[ -n $conf ]] && echo true || echo false)" "$HARDEN_OK" "$HARDEN_TOT"
+}
+
+# ───────────────────────── Doctor ─────────────────────────
+DR_E=0; DR_W=0
+dr_ok()   { printf '  %s %s\n' "${G}✔${N}" "$*"; }
+dr_warn() { printf '  %s %s\n' "${Y}⚠${N}" "$*"; DR_W=$((DR_W+1)); }
+dr_err()  { printf '  %s %s\n' "${R}✘${N}" "$*"; DR_E=$((DR_E+1)); }
+bootloader_has() {
+  case $(detect_bootloader) in
+    limine)       grep -q "$1" /etc/default/limine 2>/dev/null;;
+    grub)         grep -q "$1" /etc/default/grub 2>/dev/null;;
+    systemd-boot) grep -q "$1" /etc/kernel/cmdline 2>/dev/null;;
+    *) return 1;;
+  esac
+}
+doctor_kparam() {  # opción clave valor
+  local o=$1 key=$2 val=$3
+  [[ $(state_get "$o") == max ]] || return 0
+  if tr ' ' '\n' </proc/cmdline | grep -qx "$key=$val"; then dr_ok "$o: $key=$val está activo en este arranque"
+  elif bootloader_has "$key"; then dr_warn "$o: $key=$val está en el bootloader pero no en este arranque → reinicia"
+  else dr_err "$o: $key=$val no está en el bootloader. Ejecuta: perfmode set $o=max"; fi
+}
+cmd_doctor() {
+  local u o conf live detail line n=0 failed l
+  DR_E=0; DR_W=0
+  echo "${B}perfmode doctor${N}"; echo
+  echo "${B}Otros gestores de energía${N}"
+  for u in tlp auto-cpufreq tuned tuned-ppd cpupower laptop-mode; do
+    if systemctl is-active --quiet "$u.service" 2>/dev/null; then dr_warn "$u está activo y puede pisar los ajustes de perfmode"; n=1; fi
+  done
+  ((n)) || dr_ok "ninguno (tlp, auto-cpufreq, tuned…) está activo"
+  if systemctl is-active --quiet power-profiles-daemon.service 2>/dev/null; then
+    line=$(journalctl -b -u power-profiles-daemon -p err --no-pager -q 2>/dev/null | tail -1)
+    if [[ -n $line ]]; then dr_warn "power-profiles-daemon registra errores: ${line:0:150}"
+    else dr_ok "power-profiles-daemon activo y sin errores en este arranque"; fi
+  elif [[ -e $PPD_MARK ]]; then dr_ok "power-profiles-daemon desactivado por perfmode (governor directo)"
+  fi
+
+  if [[ -n $(state_get scheduler) ]]; then
+    NA=""; scheduler_avail || dr_warn "scheduler: configurado, pero ya no está disponible ($NA)"
+    for u in scx scx_loader; do
+      systemctl is-active --quiet "$u.service" 2>/dev/null &&
+        dr_err "$u.service está activo a la vez que el planificador de perfmode (solo puede haber uno): perfmode set scheduler=default"
+    done
+  fi
+
+  echo; echo "${B}Servicios de perfmode${N}"
+  failed=$(systemctl list-units --failed --no-legend --plain 'perfmode-*' 2>/dev/null | awk '{print $1}')
+  if [[ -n $failed ]]; then while read -r u; do dr_err "$u ha fallado (revisa: journalctl -u $u)"; done <<<"$failed"
+  else dr_ok "ningún servicio perfmode-* en fallo"; fi
+  if [[ -e $AC_RULE || -e $AC_UNIT ]]; then
+    if [[ -e $AC_RULE && -e $AC_UNIT ]]; then dr_ok "modo cable/batería instalado"
+    else dr_err "modo cable/batería incompleto (falta la regla de udev o la unidad)"; fi
+    systemctl is-enabled --quiet perfmode-ac.service 2>/dev/null || dr_err "perfmode-ac.service no está habilitado (perfmode ac enable)"
+    [[ -x $BIN ]] || dr_err "falta $BIN, que usa el modo cable/batería"
+  fi
+  if watch_enabled; then
+    systemctl is-active --quiet perfmode-watch.timer 2>/dev/null && dr_ok "vigilante activo" || dr_err "el vigilante está instalado pero su temporizador no corre (perfmode watch enable)"
+  fi
+
+  echo; echo "${B}Opciones: configurado frente a real${N}"
+  n=0
+  for o in "${OPTS[@]}"; do
+    NA=""; "${o}_avail" || continue
+    conf=$(state_get "$o"); [[ -n $conf ]] || continue
+    n=1
+    IFS='|' read -r live detail <<<"$("${o}_live")"
+    if [[ $live == unknown ]]; then dr_warn "$o: configurado $(lbl "$conf") pero no se puede verificar ($detail)"
+    elif [[ $live == "$conf" ]]; then dr_ok "$o: $(lbl "$conf") activo"
+    elif [[ $o == nvme ]]; then :
+    else dr_err "$o: configurado $(lbl "$conf") pero en vivo $(lbl "$live") — $detail"; fi
+  done
+  ((n)) || dr_ok "no hay ajustes de perfmode configurados"
+  doctor_kparam nvme nvme_core.default_ps_max_latency_us 0
+  doctor_kparam usb usbcore.autosuspend -1
+  if [[ -n $(state_get hardening) ]]; then
+    harden_check
+    if ((HARDEN_OK == HARDEN_TOT)); then dr_ok "hardening: $HARDEN_OK/$HARDEN_TOT valores correctos"
+    else dr_err "hardening: solo $HARDEN_OK/$HARDEN_TOT valores correctos (¿otro fichero de sysctl lo pisa?)"; fi
+  fi
+
+  if [[ -r $GAME_SAVED && -z $(game_alive) ]]; then dr_err "modo juego interrumpido: quedaron ajustes temporales (perfmode run --restore)"; fi
+  if [[ $(findmnt -no FSTYPE / 2>/dev/null) == btrfs ]] && ! snap_available; then
+    dr_warn "tu sistema usa Btrfs pero snapper no está configurado para /: no habrá snapshots antes de los cambios"
+  fi
+
+  echo; echo "${B}Dependencias opcionales${N}"
+  n=0
+  if wifi_avail && ! have iw; then dr_warn "falta 'iw': el Wi-Fi no se puede verificar en vivo"; n=1; fi
+  if (ac_is_enabled || watch_enabled) && ! have notify-send; then dr_warn "falta 'notify-send' (libnotify): no habrá avisos de escritorio"; n=1; fi
+  ((n)) || dr_ok "no falta nada"
+
+  l=$(legacy_found)
+  if [[ -n $l ]]; then
+    echo; echo "${B}Ajustes manuales antiguos${N}"
+    while IFS= read -r line; do dr_warn "$line"; done <<<"$l"
+    echo "     Límpialos con: perfmode clean-legacy"
+  fi
+
+  echo
+  if ((DR_E)); then err "$DR_E problema(s) y $DR_W aviso(s)"; return 1
+  elif ((DR_W)); then warn "Sin problemas graves; $DR_W aviso(s)"; return 0
+  else ok "Todo correcto"; return 0; fi
+}
+
+# ───────────────────────── Vigilante (deriva y temperatura) ─────────────────────────
+WATCH_CONF=/etc/perfmode/watch.conf
+WATCH_SVC=/etc/systemd/system/perfmode-watch.service
+WATCH_TIMER=/etc/systemd/system/perfmode-watch.timer
+WATCH_DIR=/var/lib/perfmode
+WATCH_NOTIFY=1
+watch_enabled() { [[ -e $WATCH_SVC && -e $WATCH_TIMER ]]; }
+watch_note() { ((WATCH_NOTIFY)) && notify_user "$1" "$2"; return 0; }
+
+ensure_bin() {
+  local self; self=$(readlink -f "$0")
+  if [[ $self != "$BIN" ]]; then info "Instalando perfmode en $BIN"; as_root install -m755 "$self" "$BIN"; fi
+}
+
+watch_temps() {   # imprime "cpu gpu" en °C (0 = sin sensor)
+  local cpu=0 gpu=0 f t v n
+  for f in /sys/class/hwmon/hwmon*; do
+    n=$(cat "$f/name" 2>/dev/null)
+    case $n in k10temp|coretemp|zenpower)
+      for t in "$f"/temp*_input; do
+        [[ -r $t ]] || continue
+        v=$(( $(<"$t") / 1000 )); ((v > cpu)) && cpu=$v
+      done;;
+    esac
+  done
+  if have nvidia-smi; then
+    gpu=$(nvidia-smi --query-gpu=temperature.gpu --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ')
+    [[ $gpu =~ ^[0-9]+$ ]] || gpu=0
+  fi
+  echo "$cpu $gpu"
+}
+
+watch_thermal() {
+  local cpu gpu t o m heavy=() rel=$WATCH_DIR/relaxed hot=$WATCH_DIR/hot-notified now age
+  read -r cpu gpu < <(watch_temps)
+  t=$(( cpu > gpu ? cpu : gpu ))
+  now=$(date +%s)
+  if [[ -e $rel ]]; then                       # relajado antes: ¿ya se enfrió?
+    if ((t > 0 && t <= TEMP_LIMIT - 15)); then
+      while read -r o m; do [[ -n $o ]] && apply_opt "$o" "$m"; done <"$rel"
+      rm -f "$rel"
+      watch_note "perfmode · temperatura normal (${t}°C)" "Ajustes de máximo rendimiento restaurados"
+    fi
+    return 0
+  fi
+  ((t >= TEMP_LIMIT)) || return 0
+  for o in cpu boost cstates gpu; do [[ $(state_get "$o") == max ]] && heavy+=("$o"); done
+  ((${#heavy[@]})) || return 0                 # no hay nada en máximo que relajar
+  if [[ $ON_HOT == relax ]]; then
+    : >"$rel"
+    for o in "${heavy[@]}"; do echo "$o max" >>"$rel"; apply_opt "$o" default; done
+    watch_note "perfmode · temperatura alta (${t}°C)" "Rendimiento máximo desactivado en: ${heavy[*]}. Se restaurará al enfriarse."
+  else
+    age=99999; [[ -e $hot ]] && age=$(( now - $(stat -c %Y "$hot") ))
+    if ((age > 1800)); then
+      touch "$hot"
+      watch_note "perfmode · temperatura alta (${t}°C)" "Con el modo máximo activo. Considera: perfmode apply battery"
+    fi
+  fi
+}
+
+watch_drift() {
+  local o conf live detail now cnt f=$WATCH_DIR/drift
+  now=$(date +%s)
+  for o in "${OPTS[@]}"; do
+    [[ $o == nvme ]] && continue
+    [[ -e $WATCH_DIR/relaxed ]] && grep -q "^$o " "$WATCH_DIR/relaxed" && continue
+    NA=""; "${o}_avail" || continue
+    conf=$(state_get "$o"); [[ -n $conf ]] || continue
+    IFS='|' read -r live detail <<<"$("${o}_live")"
+    [[ $live == unknown || $live == "$conf" ]] && continue
+    cnt=$(awk -v o="$o" -v t="$now" '$1==o && t-$2<3600 {n++} END{print n+0}' "$f" 2>/dev/null); cnt=${cnt:-0}
+    echo "$o $now" >>"$f"
+    if ((cnt >= 3)); then
+      ((cnt == 3)) && watch_note "perfmode · '$o' se deshace solo" "Algo lo está cambiando repetidamente; dejo de reaplicarlo. Revisa: perfmode doctor"
+      continue
+    fi
+    info "deriva en $o (configurado $conf, en vivo $live): reaplicando"
+    apply_opt "$o" "$conf"
+  done
+  [[ -e $f ]] && awk -v t="$now" 't-$2<3600' "$f" >"$f.tmp" && mv "$f.tmp" "$f"
+  if [[ -n $(state_get hardening) ]]; then
+    harden_check
+    if ((HARDEN_OK < HARDEN_TOT)); then info "hardening: valores desviados, reaplicando"; as_root sysctl -p "$HARDEN_FILE" >/dev/null 2>&1; fi
+  fi
+  return 0
+}
+
+cmd_watch_run() {
+  [[ $EUID -eq 0 ]] || { err "watch-run debe ejecutarse como root (lo lanza el temporizador)"; exit 1; }
+  pick_target_user
+  RUNTIME_ONLY=1
+  local TEMP_LIMIT=90 ON_HOT=notify REAPPLY=1 NOTIFY=1
+  # shellcheck disable=SC1090
+  [[ -r $WATCH_CONF ]] && source "$WATCH_CONF"
+  WATCH_NOTIFY=$NOTIFY
+  KEEP_UNITS=1
+  install -d "$WATCH_DIR"
+  game_stale_cleanup
+  watch_thermal
+  ((REAPPLY)) && watch_drift
+  return 0
+}
+
+watch_enable() {
+  local temp=90 onhot=notify reapply=1 notify=1
+  while (($#)); do
+    case $1 in
+      --temp)       temp=${2:-}; shift 2;;
+      --on-hot)     onhot=${2:-}; shift 2;;
+      --no-reapply) reapply=0; shift;;
+      --no-notify)  notify=0; shift;;
+      *) err "argumento desconocido: $1"; exit 2;;
+    esac
+  done
+  { [[ $temp =~ ^[0-9]+$ ]] && ((temp >= 60 && temp <= 110)); } || { err "--temp debe estar entre 60 y 110 (°C)"; exit 2; }
+  [[ $onhot == notify || $onhot == relax ]] || { err "--on-hot admite: notify | relax"; exit 2; }
+  need_sudo; ensure_bin
+  printf 'TEMP_LIMIT=%s\nON_HOT=%s\nREAPPLY=%s\nNOTIFY=%s\n' "$temp" "$onhot" "$reapply" "$notify" | write_root "$WATCH_CONF"
+  write_root "$WATCH_SVC" <<EOF
+[Unit]
+Description=perfmode: vigilante de ajustes y temperatura
+
+[Service]
+Type=oneshot
+Nice=10
+ExecStart=$BIN watch-run
+EOF
+  write_root "$WATCH_TIMER" <<EOF
+[Unit]
+Description=perfmode: vigilante (cada minuto)
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target
+EOF
+  as_root install -d "$WATCH_DIR"
+  as_root systemctl daemon-reload
+  as_root systemctl enable --now perfmode-watch.timer >/dev/null 2>&1
+  ((DRY)) && return 0
+  ok "Vigilante activado (cada minuto)."
+  watch_status
+}
+watch_disable() {
+  need_sudo
+  as_root systemctl disable --now perfmode-watch.timer >/dev/null 2>&1
+  remove_root "$WATCH_SVC"; remove_root "$WATCH_TIMER"; remove_root "$WATCH_CONF"
+  if [[ -e $WATCH_DIR/relaxed ]]; then
+    warn "Había opciones relajadas por temperatura ($(awk '{printf "%s ", $1}' "$WATCH_DIR/relaxed")): siguen en predeterminado."
+  fi
+  as_root rm -rf "$WATCH_DIR"
+  as_root systemctl daemon-reload
+  ((DRY)) && return 0
+  ok "Vigilante desactivado."
+}
+watch_status() {
+  local cpu gpu
+  printf '%s\n' "${B}Vigilante:${N} $(watch_enabled && echo activo || echo 'no activo')"
+  if [[ -r $WATCH_CONF ]]; then
+    ( TEMP_LIMIT=90; ON_HOT=notify; REAPPLY=1; NOTIFY=1; source "$WATCH_CONF"
+      echo "  límite ${TEMP_LIMIT}°C · al superarlo: $ON_HOT · reaplicar si algo deshace un ajuste: $( ((REAPPLY)) && echo sí || echo no ) · avisos: $( ((NOTIFY)) && echo sí || echo no )" )
+  fi
+  read -r cpu gpu < <(watch_temps)
+  echo "  temperaturas ahora: CPU ${cpu}°C · GPU ${gpu}°C   (0 = sin sensor)"
+  [[ -e $WATCH_DIR/relaxed ]] && echo "  ${Y}⚠${N} relajado por temperatura: $(awk '{printf "%s ", $1}' "$WATCH_DIR/relaxed")"
+  return 0
+}
+cmd_watch() {
+  local sub=${1:-status}; (($#)) && shift
+  case $sub in
+    enable)  watch_enable "$@";;
+    disable) watch_disable;;
+    status)  watch_status;;
+    *) usage; exit 2;;
+  esac
+}
+
+# ───────────────────────── Coste energético ─────────────────────────
+cost_energy() {   # µJ acumulados de los paquetes de CPU (RAPL); vacío si no se puede leer
+  local f v sum=0 got=0
+  for f in /sys/class/powercap/intel-rapl:[0-9]/energy_uj; do
+    [[ -e $f ]] || continue
+    v=$(as_root cat "$f" 2>/dev/null)
+    if [[ $v =~ ^[0-9]+$ ]]; then sum=$((sum+v)); got=1; fi
+  done
+  ((got)) && echo "$sum"
+  return 0
+}
+cost_range() {
+  local f v sum=0
+  for f in /sys/class/powercap/intel-rapl:[0-9]/max_energy_range_uj; do
+    [[ -e $f ]] || continue
+    v=$(as_root cat "$f" 2>/dev/null); [[ $v =~ ^[0-9]+$ ]] && sum=$((sum+v))
+  done
+  echo "$sum"
+}
+cost_bat_uw() {   # µW que gasta el equipo con batería (solo si se está descargando)
+  local d
+  for d in /sys/class/power_supply/BAT*; do
+    [[ -r $d/power_now && $(cat "$d/status" 2>/dev/null) == Discharging ]] || continue
+    cat "$d/power_now"; return 0
+  done
+  return 0
+}
+cost_sample() {   # segundos → "cpu_w gpu_w bat_w" (n/d si no hay sensor)
+  local secs=$1 e0 e1 i g b gsum=0 gn=0 bsum=0 bn=0
+  e0=$(cost_energy)
+  for ((i=0; i<secs; i++)); do
+    sleep 1
+    if have nvidia-smi; then
+      g=$(nvidia-smi --query-gpu=power.draw --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ')
+      if [[ $g =~ ^[0-9.]+$ ]]; then gsum=$(awk -v a="$gsum" -v b="$g" 'BEGIN{print a+b}'); gn=$((gn+1)); fi
+    fi
+    b=$(cost_bat_uw)
+    if [[ -n $b ]]; then bsum=$((bsum+b)); bn=$((bn+1)); fi
+  done
+  e1=$(cost_energy)
+  awk -v e0="${e0:-}" -v e1="${e1:-}" -v r="$(cost_range)" -v s="$secs" -v gs="$gsum" -v gn="$gn" -v bs="$bsum" -v bn="$bn" 'BEGIN{
+    if (e0=="" || e1=="") c="n/d"; else { d=e1-e0; if (d<0) d+=r; c=sprintf("%.1f", d/1e6/s) }
+    g = gn>0 ? sprintf("%.1f", gs/gn) : "n/d"
+    b = bn>0 ? sprintf("%.1f", bs/bn/1e6) : "n/d"
+    print c, g, b }'
+}
+cost_show() {   # etiqueta cpu gpu bat
+  local out="CPU $2 W · GPU $3 W"
+  [[ $4 != n/d ]] && out+=" · equipo completo (batería) $4 W"
+  printf '  %-22s %s\n' "$1" "$out"
+}
+cost_delta() { awk -v a="$1" -v b="$2" 'BEGIN{ if (a=="n/d" || b=="n/d") print "n/d"; else printf "%+.1f", a-b }'; }
+COST_SAVED=()
+cost_restore() {
+  local it
+  trap - INT TERM
+  for it in "${COST_SAVED[@]}"; do "${it%%=*}_apply" "${it##*=}" >/dev/null 2>&1; done
+  COST_SAVED=()
+}
+cmd_cost() {
+  local secs=10 compare=0 a o m it cur def c1 g1 b1 c2 g2 b2
+  for a in "$@"; do
+    case $a in --compare) compare=1;; [0-9]*) secs=$a;; *) err "uso: perfmode cost [segundos] [--compare]"; exit 2;; esac
+  done
+  ((DRY)) && { info "Simulación: 'cost' solo mide; no hay nada que simular."; return 0; }
+  need_sudo
+  if [[ -z $(cost_energy) ]] && ! have nvidia-smi && [[ -z $(cost_bat_uw) ]]; then
+    err "No hay ningún sensor de potencia disponible (RAPL, NVIDIA o batería)."; exit 1
+  fi
+  warn "Deja el equipo en reposo mientras mide (${secs} s por medida)."
+  info "Midiendo con tus ajustes actuales…"
+  cur=$(cost_sample "$secs"); read -r c1 g1 b1 <<<"$cur"
+  cost_show "tus ajustes actuales" "$c1" "$g1" "$b1"
+  ((compare)) || return 0
+
+  for o in boost cstates gpu aspm pci sata usb bluetooth audio; do
+    m=$(state_get "$o"); [[ -n $m ]] || continue
+    NA=""; "${o}_avail" || continue
+    COST_SAVED+=("$o=$m")
+  done
+  ((${#COST_SAVED[@]})) || { info "No hay ajustes de perfmode (en estas opciones) que comparar."; return 0; }
+  RUNTIME_ONLY=1
+  trap cost_restore INT TERM
+  info "Pasando temporalmente a predeterminado: ${COST_SAVED[*]}"
+  for it in "${COST_SAVED[@]}"; do "${it%%=*}_apply" default >/dev/null 2>&1; done
+  sleep 5
+  info "Midiendo con todo predeterminado…"
+  def=$(cost_sample "$secs"); read -r c2 g2 b2 <<<"$def"
+  cost_restore
+  ok "Ajustes restaurados."
+  echo; cost_show "tus ajustes actuales" "$c1" "$g1" "$b1"; cost_show "todo predeterminado" "$c2" "$g2" "$b2"
+  echo "  ${B}Coste de tus ajustes en reposo:${N} CPU $(cost_delta "$c1" "$c2") W · GPU $(cost_delta "$g1" "$g2") W$([[ $b1 != n/d && $b2 != n/d ]] && echo " · equipo completo $(cost_delta "$b1" "$b2") W")"
+}
+
+# ───────────────────────── Accesos directos de escritorio ─────────────────────────
+cmd_quick() {   # lo lanzan los accesos directos (con pkexec): aplica un perfil y avisa
+  local prof=${1:-} msg
+  case $prof in
+    wired)   msg="Máximo rendimiento aplicado";;
+    battery) msg="Ajustes devueltos al sistema";;
+    saver)   msg="Ahorro máximo aplicado";;
+    *) exit 2;;
+  esac
+  ASSUME_YES=1
+  if ( cmd_apply "$prof" ) >/dev/null 2>&1; then notify_user "perfmode" "$msg"
+  else notify_user "perfmode" "No se pudo aplicar el perfil (mira: perfmode status)"; fi
+}
+cmd_shortcuts() {
+  local f="$T_HOME/.local/share/applications/perfmode.desktop" exe=""
+  case ${1:-} in
+    install)
+      exe=$(command -v perfmode) || exe=""
+      [[ $exe == /* ]] || { [[ -x $BIN ]] && exe=$BIN; }
+      [[ -x $exe ]] || { err "Instala perfmode primero: sudo install -m755 perfmode /usr/local/bin/perfmode"; exit 1; }
+      as_user mkdir -p "$(dirname "$f")"
+      as_user tee "$f" >/dev/null <<EOF
+[Desktop Entry]
+Type=Application
+Name=perfmode
+GenericName=Ajustes de energía y rendimiento
+Comment=Máximo rendimiento, ahorro o predeterminado con un clic
+Exec=$exe
+Icon=preferences-system-power-management
+Terminal=true
+Categories=System;Settings;
+Actions=max;default;saver;
+
+[Desktop Action max]
+Name=Máximo rendimiento
+Exec=pkexec $exe quick wired
+
+[Desktop Action default]
+Name=Predeterminado del sistema
+Exec=pkexec $exe quick battery
+
+[Desktop Action saver]
+Name=Ahorro máximo
+Exec=pkexec $exe quick saver
+EOF
+      ((DRY)) || ok "Acceso directo creado: aparece como 'perfmode' en el menú de aplicaciones (clic derecho → acciones)." ;;
+    remove)
+      as_user rm -f "$f"
+      ((DRY)) || ok "Acceso directo eliminado." ;;
+    *) err "uso: perfmode shortcuts install|remove"; exit 2 ;;
+  esac
+}
+
+# ───────────────────────── Bloqueo (para operaciones concurrentes) ─────────────────────────
+PM_LOCKED=0
+lock_take() {
+  ((PM_LOCKED)) && return 0
+  exec 9>/run/perfmode.lock 2>/dev/null || return 0
+  flock 9 2>/dev/null; PM_LOCKED=1
+}
+
+# ───────────────────────── Snapshots de Btrfs (snapper) ─────────────────────────
+# Antes de cambios grandes (apply, default, import, profile use) crea un snapshot pre/post de /.
+SNAP_CONF=/etc/perfmode/snapshot.conf
+SNAP_DESC=""
+SNAP_PRE=""
+snap_available() { have snapper && [[ -e /etc/snapper/configs/root ]]; }
+snap_enabled() {
+  snap_available || return 1
+  local SNAPSHOT=1
+  # shellcheck disable=SC1090
+  [[ -r $SNAP_CONF ]] && source "$SNAP_CONF"
+  ((SNAPSHOT))
+}
+snap_pre() {   # descripción
+  SNAP_PRE=""
+  snap_enabled || return 0
+  if ((DRY)); then sim "snapshot de Btrfs (snapper) antes del cambio: $1"; return 0; fi
+  SNAP_PRE=$(as_root snapper -c root create --type pre --print-number --cleanup-algorithm number --description "$1" 2>/dev/null)
+  if [[ $SNAP_PRE =~ ^[0-9]+$ ]]; then info "Snapshot previo creado (#$SNAP_PRE): podrás volver atrás desde el menú de arranque."
+  else SNAP_PRE=""; warn "No se pudo crear el snapshot previo; continúo sin él."; fi
+}
+snap_post() {   # descripción
+  [[ -n $SNAP_PRE ]] || return 0
+  as_root snapper -c root create --type post --pre-number "$SNAP_PRE" --cleanup-algorithm number --description "$1" >/dev/null 2>&1
+  SNAP_PRE=""
+}
+cmd_snapshot() {
+  local sub=${1:-status}; (($#)) && shift
+  case $sub in
+    status)
+      printf '%s\n' "${B}Snapshots antes de cambios grandes${N}"
+      if ! have snapper; then echo "  ✘ snapper no está instalado (sudo pacman -S snapper)"
+      elif [[ ! -e /etc/snapper/configs/root ]]; then echo "  ✘ snapper no tiene configuración para / (sudo snapper -c root create-config /)"
+      else
+        echo "  $(snap_enabled && echo "${G}✔ activado${N}" || echo "${Y}○ desactivado${N}") · perfmode snapshot on|off"
+        echo "  $(snapper -c root list 2>/dev/null | grep -c perfmode) snapshots de perfmode · perfmode snapshot list"
+      fi;;
+    on|off)
+      snap_available || { err "snapper no está disponible o no tiene configuración para /"; exit 1; }
+      need_sudo; printf 'SNAPSHOT=%s\n' "$([[ $sub == on ]] && echo 1 || echo 0)" | write_root "$SNAP_CONF"
+      ((DRY)) || ok "Snapshots automáticos $([[ $sub == on ]] && echo activados || echo desactivados).";;
+    list)
+      snap_available || { err "snapper no está disponible o no tiene configuración para /"; exit 1; }
+      as_root snapper -c root list | awk 'NR<=2 || /perfmode/';;
+    now)
+      snap_available || { err "snapper no está disponible o no tiene configuración para /"; exit 1; }
+      need_sudo
+      ((DRY)) && { sim "snapshot de Btrfs: perfmode: ${*:-manual}"; return 0; }
+      as_root snapper -c root create --cleanup-algorithm number --description "perfmode: ${*:-manual}" && ok "Snapshot creado.";;
+    *) usage; exit 2;;
+  esac
+}
+
+# ───────────────────────── Modo juego (perfmode run) ─────────────────────────
+# 'perfmode run <programa>' pone el máximo solo mientras el programa corre y lo devuelve al terminar.
+# En Steam: perfmode run %command%      (la primera vez: perfmode run --setup para no pedir contraseña)
+GAME_SAVED=/etc/perfmode/game.saved
+GAME_PIDS=/run/perfmode-game.pids
+GAME_SUDOERS=/etc/sudoers.d/perfmode-game
+GAME_OPTS=(cpu boost cstates gpu aspm pci sata usb bluetooth audio)   # sin wifi/wireplumber: reiniciarían servicios en pleno juego
+
+game_alive() {
+  local p; [[ -r $GAME_PIDS ]] || return 0
+  while read -r p; do [[ $p =~ ^[0-9]+$ ]] && kill -0 "$p" 2>/dev/null && echo "$p"; done <"$GAME_PIDS"
+  return 0
+}
+game_prune() {
+  local alive; alive=$(game_alive)
+  if [[ -n $alive ]]; then printf '%s\n' "$alive" >"$GAME_PIDS"; else rm -f "$GAME_PIDS"; fi
+}
+game_restore() {   # devuelve los ajustes que cambió el modo juego (root)
+  local it
+  [[ -r $GAME_SAVED ]] || return 0
+  RUNTIME_ONLY=1; KEEP_UNITS=1
+  while read -r it; do [[ -n $it ]] && apply_opt "${it%%=*}" "${it##*=}" >/dev/null 2>&1; done <"$GAME_SAVED"
+  rm -f "$GAME_SAVED" "$GAME_PIDS"
+  ac_is_enabled && cmd_ac_event >/dev/null 2>&1
+  return 0
+}
+game_valid_list() { [[ -z $1 ]] && return 0; local x; for x in ${1//,/ }; do [[ " ${OPTS[*]} " == *" $x "* ]] || return 1; done; }
+
+cmd_game_on() {   # interno: pid [--scheduler] [--profile N] [--only a,b] [--skip a,b]
+  [[ $EUID -eq 0 ]] || { err "game-on es interno: lo lanza 'perfmode run'"; exit 1; }
+  local pid=${1:-}; (($#)) && shift
+  [[ $pid =~ ^[0-9]+$ ]] || { err "pid no válido"; exit 2; }
+  local sched=0 profile="" only="" skip="" o m cur live pf k v
+  local targets=() saved=() saved_apply=()
+  while (($#)); do
+    case $1 in
+      --scheduler) sched=1; shift;;
+      --profile)   profile=${2:-}; shift 2;;
+      --only)      only=${2:-}; shift 2;;
+      --skip)      skip=${2:-}; shift 2;;
+      *) err "argumento no válido: $1"; exit 2;;
+    esac
+  done
+  [[ -z $profile || $profile =~ ^[a-z0-9_-]{1,32}$ ]] || { err "nombre de perfil no válido"; exit 2; }
+  game_valid_list "$only" && game_valid_list "$skip" || { err "lista de opciones no válida"; exit 2; }
+  pick_target_user; RUNTIME_ONLY=1; KEEP_UNITS=1
+  lock_take; game_prune
+  if [[ -z $(game_alive) ]]; then
+    [[ -r $GAME_SAVED ]] && game_restore            # restos de una sesión interrumpida
+    if [[ -n $profile ]]; then
+      pf=$PROFILE_DIR/$profile.profile
+      [[ -r $pf ]] || { err "no existe el perfil '$profile'"; exit 1; }
+      while IFS='=' read -r k v || [[ -n $k ]]; do
+        [[ $k == opt.* ]] || continue
+        o=${k#opt.}
+        [[ " ${AC_OPTS[*]} scheduler " == *" $o "* && ( $v == max || $v == min || $v == default ) ]] && targets+=("$o=$v")
+      done <"$pf"
+    else
+      for o in "${GAME_OPTS[@]}"; do targets+=("$o=max"); done
+      ((sched)) && targets+=("scheduler=max")
+    fi
+    for m in "${targets[@]}"; do
+      o=${m%%=*}
+      [[ -n $only && ,$only, != *,$o,* ]] && continue
+      [[ -n $skip && ,$skip, == *,$o,* ]] && continue
+      NA=""; "${o}_avail" || continue
+      cur=$(state_get "$o"); cur=${cur:-default}
+      if [[ $cur == "${m##*=}" ]]; then
+        IFS='|' read -r live _ <<<"$("${o}_live")"
+        [[ $live == "${m##*=}" || $live == unknown || ${m##*=} == default ]] && continue    # ya está así
+      fi
+      saved+=("$o=$cur"); saved_apply+=("$m")
+    done
+    if ((${#saved[@]})); then
+      install -d /etc/perfmode; printf '%s\n' "${saved[@]}" >"$GAME_SAVED"       # primero se guarda, luego se aplica
+      for m in "${saved_apply[@]}"; do apply_opt "${m%%=*}" "${m##*=}" >/dev/null 2>&1; done
+    fi
+  fi
+  echo "$pid" >>"$GAME_PIDS"
+}
+
+cmd_game_off() {   # interno: pid
+  [[ $EUID -eq 0 ]] || { err "game-off es interno: lo lanza 'perfmode run'"; exit 1; }
+  local pid=${1:-}; [[ $pid =~ ^[0-9]+$ ]] || { err "pid no válido"; exit 2; }
+  pick_target_user; RUNTIME_ONLY=1; KEEP_UNITS=1; lock_take
+  if [[ -r $GAME_PIDS ]]; then grep -vx "$pid" "$GAME_PIDS" >"$GAME_PIDS.tmp"; mv "$GAME_PIDS.tmp" "$GAME_PIDS"; fi
+  game_prune
+  [[ -z $(game_alive) ]] && game_restore
+  return 0
+}
+cmd_game_restore() {   # interno/manual: fuerza la restauración (sesión interrumpida)
+  [[ $EUID -eq 0 ]] || { err "usa: perfmode run --restore"; exit 1; }
+  pick_target_user; RUNTIME_ONLY=1; KEEP_UNITS=1; lock_take
+  rm -f "$GAME_PIDS"; game_restore
+}
+game_stale_cleanup() {   # lo llama el vigilante: ¿quedó un modo juego a medias?
+  [[ -r $GAME_SAVED ]] || return 0
+  game_prune
+  [[ -n $(game_alive) ]] && return 0
+  lock_take; game_restore
+  watch_note "perfmode · modo juego interrumpido" "Se han restaurado los ajustes temporales"
+}
+
+game_setup() {
+  local u=$T_USER
+  [[ $u != root && $u =~ ^[a-z_][a-z0-9_-]*$ ]] || { err "no puedo determinar tu usuario (¿ejecutas como root?)"; exit 1; }
+  need_sudo; ensure_bin
+  local tmp; tmp=$(mktemp)
+  printf '# Gestionado por perfmode: el modo juego (perfmode run) no pide contraseña\n%s ALL=(root) NOPASSWD: %s game-on *, %s game-off *\n' "$u" "$BIN" "$BIN" >"$tmp"
+  if ! have visudo || ! visudo -cf "$tmp" >/dev/null 2>&1; then rm -f "$tmp"; err "visudo no valida la regla; no se instala"; exit 1; fi
+  if ((DRY)); then sim "instalar $GAME_SUDOERS:"; sed 's/^/          | /' "$tmp"; rm -f "$tmp"; return 0; fi
+  as_root install -m 0440 -o root -g root "$tmp" "$GAME_SUDOERS"; rm -f "$tmp"
+  ok "Listo: '$u' puede lanzar el modo juego sin contraseña."
+  echo "  Solo permite '$BIN game-on' y 'game-off' (ajustar/restaurar rendimiento), nada más."
+  echo "  Steam → Propiedades → Opciones de lanzamiento:  perfmode run %command%"
+}
+game_unsetup() { need_sudo; remove_root "$GAME_SUDOERS"; ((DRY)) || ok "Regla sudo del modo juego eliminada."; }
+
+game_acquire() {   # flags…
+  local bin=$BIN out rc
+  [[ -x $bin ]] || bin=$(readlink -f "$0")
+  out=$(sudo -n "$bin" game-on "$$" "$@" 2>&1); rc=$?
+  ((rc == 0)) && return 0
+  if [[ $out == *password* || $out == *terminal* ]]; then
+    if [[ -t 0 || -t 1 || -t 2 ]]; then
+      info "Hace falta sudo (para no tener que escribirlo: perfmode run --setup)"
+      sudo "$bin" game-on "$$" "$@"; return
+    fi
+    err "Sin terminal y sin permiso sudo sin contraseña. Ejecuta una vez en una terminal: perfmode run --setup"; return 1
+  fi
+  err "No se pudo activar el modo juego: ${out:-sin mensaje}"; return 1
+}
+game_release() {
+  local bin=$BIN
+  [[ -x $bin ]] || bin=$(readlink -f "$0")
+  sudo -n "$bin" game-off "$$" >/dev/null 2>&1 && return 0
+  if [[ -t 0 || -t 1 || -t 2 ]]; then sudo "$bin" game-off "$$"; return; fi
+  warn "No pude restaurar los ajustes (sin permiso). Ejecuta: perfmode run --restore"
+}
+
+cmd_run() {
+  local flags=() setup=0 unsetup=0 restore=0 rc game_cmd=()
+  while (($#)); do
+    case $1 in
+      --setup) setup=1; shift;;
+      --unsetup) unsetup=1; shift;;
+      --restore) restore=1; shift;;
+      --scheduler) flags+=(--scheduler); shift;;
+      --profile) flags+=(--profile "${2:-}"); shift 2;;
+      --only) flags+=(--only "${2:-}"); shift 2;;
+      --skip) flags+=(--skip "${2:-}"); shift 2;;
+      --) shift; break;;
+      -*) err "opción desconocida para 'run': $1 (usa '--' antes del programa si lleva opciones propias)"; exit 2;;
+      *) break;;
+    esac
+  done
+  ((setup)) && { game_setup; return; }
+  ((unsetup)) && { game_unsetup; return; }
+  ((restore)) && { need_sudo; as_root "${BIN:-perfmode}" game-restore; return; }
+  (($#)) || { err "uso: perfmode run [--scheduler] [--profile N] [--only a,b] [--skip a,b] [--] <programa> [args…]"; exit 2; }
+  game_cmd=("$@")
+  if ((DRY)); then
+    info "Modo juego (simulación): pondría al máximo ${flags[*]:-las opciones habituales} mientras corre: ${game_cmd[*]}"
+    return 0
+  fi
+  have "${game_cmd[0]}" || [[ -x ${game_cmd[0]} ]] || { err "no encuentro el programa: ${game_cmd[0]}"; exit 127; }
+  game_acquire "${flags[@]}" || exit 1
+  trap game_release EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  "${game_cmd[@]}"; rc=$?
+  return $rc
+}
+
+# ───────────────────────── Perfiles con nombre ─────────────────────────
+PROFILE_DIR=/etc/perfmode/profiles
+profile_valid() { [[ $1 =~ ^[a-z0-9_-]{1,32}$ ]] && [[ $1 != wired && $1 != battery && $1 != saver && $1 != auto && $1 != default ]]; }
+profile_names() { local f; for f in "$PROFILE_DIR"/*.profile; do [[ -e $f ]] && basename "$f" .profile; done; return 0; }
+profile_count() { grep -c -E '^opt\.[a-z]+=(max|min)$' "$1" 2>/dev/null; }
+profile_modified() {   # nombre → 0 si el estado actual ya no coincide con el perfil
+  local f=$PROFILE_DIR/$1.profile k v o cur ac="" acskip=""
+  declare -A want=()
+  [[ -r $f ]] || return 1
+  while IFS='=' read -r k v || [[ -n $k ]]; do
+    case $k in opt.*) want[${k#opt.}]=$v;; ac) ac=$v;; ac.skip) acskip=$v;; esac
+  done <"$f"
+  for o in "${OPTS[@]}"; do
+    if [[ $ac == on && " ${AC_OPTS[*]} " == *" $o "* && ,$acskip, != *,$o,* ]]; then continue; fi    # los gestiona el modo cable/batería
+    NA=""; "${o}_avail" || continue
+    cur=$(state_get "$o"); cur=${cur:-default}
+    [[ ${want[$o]:-default} == "$cur" ]] || return 0
+  done
+  return 1
+}
+profile_label() {   # texto para 'status' (vacío si no hay perfil activo)
+  local n; n=$(state_get profile); [[ -n $n && -r $PROFILE_DIR/$n.profile ]] || return 0
+  if profile_modified "$n"; then echo "$n (modificado desde entonces)"; else echo "$n"; fi
+}
+profile_save() {
+  local name=${1:-} f
+  profile_valid "$name" || { err "nombre no válido: usa a-z, 0-9, '-' o '_' (y no wired, battery, saver, auto, default)"; exit 2; }
+  f=$PROFILE_DIR/$name.profile
+  if [[ -e $f ]]; then confirm "El perfil '$name' ya existe. ¿Sobrescribirlo?" || return 0; fi
+  need_sudo
+  cmd_export - | grep -v -E '^(harden|watch[.a-z]*)=' | write_root "$f"
+  ((DRY)) && return 0
+  state_set profile "$name"
+  ok "Perfil '$name' guardado ($(profile_count "$f") ajustes). Para volver a él: perfmode profile use $name"
+}
+profile_use() {
+  local name=${1:-} f=$PROFILE_DIR/${1:-}.profile
+  profile_valid "$name" && [[ -r $f ]] || { err "No existe el perfil '${name}'. Los guardados: $(profile_names | paste -sd' ' )"; exit 1; }
+  SNAP_DESC="perfmode: perfil $name"
+  cmd_import "$f" --exact
+  ((DRY)) || state_set profile "$name"
+}
+profile_list() {
+  local n act; act=$(state_get profile)
+  if [[ -z $(profile_names) ]]; then info "No hay perfiles guardados. Crea uno con tus ajustes actuales: perfmode profile save <nombre>"; return 0; fi
+  while read -r n; do
+    printf '  %s%-16s%s %s ajustes%s%s\n' "$B" "$n" "$N" "$(profile_count "$PROFILE_DIR/$n.profile")" \
+      "$(grep -q '^ac=on' "$PROFILE_DIR/$n.profile" && echo ' · modo cable/batería')" \
+      "$([[ $n == "$act" ]] && echo "  ${G}← activo${N}")"
+  done < <(profile_names)
+}
+profile_show() {
+  local n=${1:-}
+  profile_valid "$n" && [[ -r $PROFILE_DIR/$n.profile ]] || { err "No existe el perfil '$n'"; exit 1; }
+  grep -v '^#' "$PROFILE_DIR/$n.profile"
+}
+profile_delete() {
+  local n=${1:-}
+  profile_valid "$n" && [[ -r $PROFILE_DIR/$n.profile ]] || { err "No existe el perfil '$n'"; exit 1; }
+  confirm "¿Borrar el perfil '$n'?" || return 0
+  need_sudo; remove_root "$PROFILE_DIR/$n.profile"
+  ((DRY)) && return 0
+  [[ $(state_get profile) == "$n" ]] && state_set profile default
+  ok "Perfil '$n' borrado."
+}
+profile_menu() {
+  local c n names=() i=0
+  profile_list; echo
+  mapfile -t names < <(profile_names)
+  read -rp "  1) usar uno  2) guardar los ajustes actuales  3) borrar uno  [Enter = cancelar]: " c
+  case $c in
+    1) ((${#names[@]})) || return 0
+       for n in "${names[@]}"; do i=$((i+1)); echo "    $i) $n"; done
+       read -rp "  número: " c; [[ $c =~ ^[0-9]+$ ]] && ((c >= 1 && c <= ${#names[@]})) && profile_use "${names[c-1]}";;
+    2) read -rp "  nombre del perfil: " n; [[ -n $n ]] && profile_save "$n";;
+    3) ((${#names[@]})) || return 0
+       for n in "${names[@]}"; do i=$((i+1)); echo "    $i) $n"; done
+       read -rp "  número: " c; [[ $c =~ ^[0-9]+$ ]] && ((c >= 1 && c <= ${#names[@]})) && profile_delete "${names[c-1]}";;
+  esac
+  return 0
+}
+cmd_profile() {
+  local sub=${1:-list}; (($#)) && shift
+  case $sub in
+    save)        profile_save "$@";;
+    use)         profile_use "$@";;
+    list)        profile_list;;
+    show)        profile_show "$@";;
+    delete|rm)   profile_delete "$@";;
+    names)       profile_names;;
+    *) usage; exit 2;;
+  esac
+}
+
+# ───────────────────────── Benchmark (perfmode bench) ─────────────────────────
+# Mide CPU (1 hilo y todos), latencia de despertar y disco con tus ajustes y con todo predeterminado.
+bench_py() {   # segundos → "cpu1 cpuN lat_media_us lat_p99_us"
+  python3 - "$1" <<'PY'
+import os, sys, time, multiprocessing as mp
+def burn(secs):
+    n = 0
+    end = time.perf_counter() + secs
+    while time.perf_counter() < end:
+        t = 0
+        for i in range(20000):
+            t += (i * i) % 7
+        n += 20000
+    return n
+def main():
+    secs = float(sys.argv[1])
+    c1 = burn(secs) / secs / 1e6
+    cpus = os.cpu_count() or 1
+    with mp.get_context("fork").Pool(cpus) as p:
+        cn = sum(p.map(burn, [secs] * cpus)) / secs / 1e6
+    lat = []
+    for _ in range(1500):
+        t0 = time.perf_counter(); time.sleep(0.001)
+        lat.append((time.perf_counter() - t0 - 0.001) * 1e6)
+    lat.sort()
+    print("%.2f %.2f %.1f %.1f" % (c1, cn, sum(lat) / len(lat), lat[int(len(lat) * 0.99)]))
+if __name__ == "__main__":
+    main()
+PY
+}
+bench_dd_speed() { awk '{ for (i=1;i<=NF;i++) if ($i ~ /^(kB|MB|GB)\/s$/) { v=$(i-1); if ($i=="GB/s") v*=1000; else if ($i=="kB/s") v/=1000; printf "%.0f", v; exit } }' <<<"$1"; }
+bench_disk() {   # MB → "escritura lectura" en MB/s
+  local mb=$1 src dst w r out
+  src=$(mktemp -p /var/tmp perfmode-bench-src.XXXXXX) || { echo "n/d n/d"; return; }
+  dst=$(mktemp -p /var/tmp perfmode-bench-dst.XXXXXX) || { rm -f "$src"; echo "n/d n/d"; return; }
+  head -c "${mb}M" /dev/urandom >"$src"
+  out=$(LC_ALL=C dd if="$src" of="$dst" bs=1M oflag=direct 2>&1 | tail -1); w=$(bench_dd_speed "$out")
+  if [[ -z $w ]]; then out=$(LC_ALL=C dd if="$src" of="$dst" bs=1M conv=fdatasync 2>&1 | tail -1); w=$(bench_dd_speed "$out"); fi
+  out=$(LC_ALL=C dd if="$dst" of=/dev/null bs=1M iflag=direct 2>&1 | tail -1); r=$(bench_dd_speed "$out")
+  if [[ -z $r ]]; then sync; echo 3 | as_root tee /proc/sys/vm/drop_caches >/dev/null 2>&1
+    out=$(LC_ALL=C dd if="$dst" of=/dev/null bs=1M 2>&1 | tail -1); r=$(bench_dd_speed "$out"); fi
+  rm -f "$src" "$dst"; echo "${w:-n/d} ${r:-n/d}"
+}
+bench_run() {   # segundos MB nodisk → "c1 cN lat_avg lat_p99 w r"
+  local secs=$1 mb=$2 nodisk=$3 py="n/d n/d n/d n/d" dk="n/d n/d"
+  have python3 && py=$(bench_py "$secs")
+  ((nodisk)) || dk=$(bench_disk "$mb")
+  echo "$py $dk"
+}
+BENCH_SAVED=()
+BENCH_CPU=()
+bench_cpu_set() {   # líneas "fichero=valor" por stdin → escribe como root
+  as_root sh -c 'while IFS="=" read -r f v; do [ -w "$f" ] && echo "$v" > "$f" 2>/dev/null; done; exit 0'
+}
+bench_restore() {
+  local it
+  trap - INT TERM EXIT
+  [[ ${#BENCH_CPU[@]} -gt 0 ]] && printf '%s\n' "${BENCH_CPU[@]}" | bench_cpu_set
+  for it in "${BENCH_SAVED[@]}"; do "${it%%=*}_apply" "${it##*=}" >/dev/null 2>&1; done
+  BENCH_SAVED=(); BENCH_CPU=()
+}
+bench_row() {   # etiqueta defecto tuyo sentido(1 = más es mejor, 0 = menos es mejor) unidad
+  awk -v l="$1" -v d="$2" -v t="$3" -v s="$4" -v u="$5" -v G="$G" -v R="$R" -v N="$N" 'BEGIN{
+    if (d=="n/d" || t=="n/d" || d+0==0) { printf "  %-26s %12s %12s   n/d\n", l, d, t; exit }
+    g = (s==1) ? (t-d)/d*100 : (d-t)/d*100
+    col = (g>=0.5) ? G : (g<=-0.5 ? R : "")
+    printf "  %-26s %12s %12s   %s%+.1f %%%s\n", l, d " " u, t " " u, col, g, N }'
+}
+cmd_bench() {
+  local quick=0 nodisk=0 compare=1 a secs=4 mb=256 o m f cur defv A B
+  for a in "$@"; do
+    case $a in --quick) quick=1;; --no-disk) nodisk=1;; --no-compare) compare=0;; *) err "uso: perfmode bench [--quick] [--no-disk] [--no-compare]"; exit 2;; esac
+  done
+  ((quick)) && { secs=2; mb=128; }
+  ((DRY)) && { info "Simulación: 'bench' solo mide (y compara de forma temporal); no hay nada que simular."; return 0; }
+  have python3 || warn "Sin python3 no se puede medir CPU ni latencia (solo el disco)."
+  need_sudo
+  warn "No uses el equipo mientras corre (unos $(( (secs * 2 + 5) * (compare + 1) + (nodisk ? 0 : 6) )) s)."
+  info "Midiendo con tus ajustes actuales…"
+  A=$(bench_run "$secs" "$mb" "$nodisk")
+  if ((compare)); then
+    for o in boost cstates aspm pci sata usb bluetooth audio; do      # lo que se puede conmutar sin riesgo y en caliente
+      m=$(state_get "$o"); [[ -n $m ]] || continue
+      NA=""; "${o}_avail" || continue
+      BENCH_SAVED+=("$o=$m")
+    done
+    cur=$(cat /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_governor 2>/dev/null | sort -u | paste -sd,)
+    if [[ $cur == performance ]]; then
+      for f in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_governor /sys/devices/system/cpu/cpu[0-9]*/cpufreq/energy_performance_preference; do
+        [[ -r $f ]] && BENCH_CPU+=("$f=$(<"$f")")
+      done
+    fi
+    if ((${#BENCH_SAVED[@]} == 0 && ${#BENCH_CPU[@]} == 0)); then
+      info "No hay ajustes de perfmode que comparar (todo está ya como el sistema)."; compare=0
+    fi
+  fi
+  if ((compare)); then
+    RUNTIME_ONLY=1
+    trap bench_restore EXIT INT TERM
+    info "Pasando temporalmente a predeterminado: ${BENCH_SAVED[*]} ${BENCH_CPU:+governor de la CPU}"
+    for m in "${BENCH_SAVED[@]}"; do "${m%%=*}_apply" default >/dev/null 2>&1; done
+    if ((${#BENCH_CPU[@]})); then
+      { for f in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_governor; do echo "$f=powersave"; done
+        for f in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/energy_performance_preference; do [[ -e $f ]] && echo "$f=balance_performance"; done; } | bench_cpu_set
+    fi
+    sleep 5
+    info "Midiendo con todo predeterminado…"
+    B=$(bench_run "$secs" "$mb" "$nodisk")
+    bench_restore; ok "Ajustes restaurados."
+  fi
+  local c1 cn la lp w r d1 dn dla dlp dw dr
+  read -r c1 cn la lp w r <<<"$A"
+  echo
+  if ((compare)); then
+    read -r d1 dn dla dlp dw dr <<<"$B"
+    printf '  %-26s %12s %12s   %s\n' "" "predeterminado" "tus ajustes" "diferencia"
+    bench_row "CPU · 1 hilo" "$d1" "$c1" 1 "Mop/s"
+    bench_row "CPU · todos los hilos" "$dn" "$cn" 1 "Mop/s"
+    bench_row "latencia de despertar (media)" "$dla" "$la" 0 "µs"
+    bench_row "latencia de despertar (p99)" "$dlp" "$lp" 0 "µs"
+    ((nodisk)) || { bench_row "disco · escritura" "$dw" "$w" 1 "MB/s"; bench_row "disco · lectura" "$dr" "$r" 1 "MB/s"; }
+    echo "  ${D}Positivo = tus ajustes mejoran. Diferencias de ±2 % son ruido de medida; repite si dudas.${N}"
+  else
+    printf '  %-26s %s\n' "CPU · 1 hilo" "$c1 Mop/s" "CPU · todos los hilos" "$cn Mop/s" "latencia (media / p99)" "$la / $lp µs"
+    ((nodisk)) || printf '  %-26s %s\n' "disco (escritura / lectura)" "$w / $r MB/s"
+  fi
+}
+
 # ───────────────────────── Menú interactivo ─────────────────────────
 cmd_menu() {
   local a c o plan=()
@@ -1178,6 +2337,12 @@ Perfil rápido:
   4) personalizar opción por opción
   5) dejar TODO predeterminado (quita también modo cable/batería y hardening)
   6) hardening de red/kernel: aplicar o quitar
+  7) doctor: detectar problemas y conflictos
+  8) vigilante: reaplicar ajustes y vigilar la temperatura
+  9) coste: medir los vatios que cuesta el modo máximo
+  p) perfiles guardados · b) benchmark (¿cuánto ganas?) · s) snapshots de Btrfs
+  u) deshacer el último cambio · l) ver el registro de cambios
+  (modo juego: perfmode run <programa> — en Steam: perfmode run %command%)
   q) salir
 EOF
   read -rp "> " a
@@ -1197,6 +2362,17 @@ EOF
     5) cmd_reset; return;;
     6) read -rp "  hardening: 1) aplicar  2) quitar  [Enter = cancelar]: " c
        case $c in 1) harden_enable;; 2) harden_disable;; esac; return;;
+    7) cmd_doctor; return;;
+    8) read -rp "  vigilante: 1) activar (aviso)  2) activar (relajar al calentarse)  3) desactivar  4) estado  [Enter = cancelar]: " c
+       case $c in 1) watch_enable;; 2) watch_enable --on-hot relax;; 3) watch_disable;; 4) watch_status;; esac; return;;
+    9) read -rp "  coste: 1) medir ahora  2) comparar con todo predeterminado  [Enter = cancelar]: " c
+       case $c in 1) cmd_cost;; 2) cmd_cost --compare;; esac; return;;
+    p|P) profile_menu; return;;
+    b|B) read -rp "  benchmark: 1) completo (compara con predeterminado)  2) rápido  3) solo medir  [Enter = cancelar]: " c
+         case $c in 1) cmd_bench;; 2) cmd_bench --quick;; 3) cmd_bench --no-compare;; esac; return;;
+    s|S) cmd_snapshot status; return;;
+    u|U) cmd_undo; return;;
+    l|L) cmd_log; return;;
     *) return;;
   esac
   ((${#plan[@]})) || { info "Nada que aplicar."; return; }
@@ -1228,27 +2404,51 @@ Uso:
   perfmode export [fichero]        exporta tu configuración (sin fichero: por pantalla)
   perfmode import <fichero>        la aplica en este equipo (se adapta si no hay batería, GPU, etc.)
   perfmode completions fish|install   autocompletado para fish
+  perfmode doctor                  detecta problemas: gestores que se pisan, servicios caídos, ajustes que no están activos…
+  perfmode watch enable [--temp N] [--on-hot notify|relax] [--no-reapply] [--no-notify]
+                                   vigilante (cada minuto): reaplica lo que algo deshaga y vigila la temperatura
+  perfmode watch status|disable    estado / desactivar el vigilante
+  perfmode cost [segundos] [--compare]
+                                   mide los vatios en reposo; --compare calcula lo que cuestan tus ajustes
+  perfmode run [--scheduler] [--profile N] [--only a,b] [--skip a,b] [--] <programa> [args…]
+                                   modo juego: máximo solo mientras corre el programa (Steam: perfmode run %command%)
+  perfmode run --setup|--unsetup|--restore
+                                   sin contraseña para el modo juego (sudoers) / quitarlo / restaurar si quedó a medias
+  perfmode profile save|use|list|show|delete <nombre>
+                                   perfiles con nombre (tus combinaciones de ajustes)
+  perfmode snapshot status|on|off|list|now
+                                   snapshots de Btrfs (snapper) antes de apply/default/import/profile use
+  perfmode bench [--quick] [--no-disk] [--no-compare]
+                                   benchmark corto: CPU, latencia y disco, con tus ajustes frente a predeterminado
+  perfmode log [N]                 últimos N cambios
+  perfmode undo                    deshace el último cambio
+  perfmode status --json           estado en JSON (para otras herramientas)
+  perfmode shortcuts install|remove   accesos directos en el menú de aplicaciones
   perfmode clean-legacy            elimina ajustes manuales equivalentes
   perfmode list                    qué hace cada modo en cada opción
 
-Global: -n / --dry-run  simula cualquier comando sin cambiar nada
+Global: -n / --dry-run  simula cualquier comando sin cambiar nada · -y / --yes  no pregunta
 
 Opciones: ${OPTS[*]}
 Modos:    max | min | default
+Nota:     'scheduler' (sched-ext, scx_lavd) no entra en los perfiles: se cambia con
+          'perfmode set scheduler=max' (juegos) / 'scheduler=min' (ahorro) / 'scheduler=default'
 EOF
 }
 
 # ───────────────────────── Principal ─────────────────────────
 args=()
 for a in "$@"; do
-  case $a in -n|--dry-run) DRY=1;; *) args+=("$a");; esac
+  # tras 'run' todo lo demás son argumentos del programa: no se interpretan como opciones de perfmode
+  if ((${#args[@]})) && [[ ${args[0]} == run ]]; then args+=("$a"); continue; fi
+  case $a in -n|--dry-run) DRY=1;; -y|--yes) ASSUME_YES=1;; *) args+=("$a");; esac
 done
 set -- "${args[@]}"
 ((DRY)) && info "${Y}Modo simulación${N}: se muestra lo que se haría, sin cambiar nada."
 
 case ${1:-menu} in
   menu)          cmd_menu ;;
-  status|s)      cmd_status ;;
+  status|s)      shift; if [[ ${1:-} == --json ]]; then status_json; else cmd_status; fi ;;
   detect)        cmd_detect ;;
   apply)         shift; cmd_apply "$@" ;;
   set)           shift; cmd_set "$@" ;;
@@ -1260,6 +2460,21 @@ case ${1:-menu} in
   export)        shift; cmd_export "$@" ;;
   import)        shift; cmd_import "$@" ;;
   completions)   shift; cmd_completions "$@" ;;
+  doctor)        cmd_doctor ;;
+  watch)         shift; cmd_watch "$@" ;;
+  watch-run)     cmd_watch_run ;;
+  cost)          shift; cmd_cost "$@" ;;
+  run)           shift; cmd_run "$@" ;;
+  game-on)       shift; cmd_game_on "$@" ;;
+  game-off)      shift; cmd_game_off "$@" ;;
+  game-restore)  cmd_game_restore ;;
+  profile)       shift; cmd_profile "$@" ;;
+  snapshot)      shift; cmd_snapshot "$@" ;;
+  bench)         shift; cmd_bench "$@" ;;
+  log)           shift; cmd_log "$@" ;;
+  undo)          cmd_undo ;;
+  shortcuts)     shift; cmd_shortcuts "$@" ;;
+  quick)         shift; cmd_quick "$@" ;;
   list)          cmd_list ;;
   -h|--help|help) usage ;;
   -V|--version)  echo "$VERSION" ;;

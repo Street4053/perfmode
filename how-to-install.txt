@@ -1,0 +1,16 @@
+sudo install -m755 ~/Descargas/perfmode /usr/local/bin/perfmode
+perfmode completions install
+perfmode clean-legacy manuales antiguos
+perfmode apply wired --dry-run
+perfmode apply wired
+perfmode harden on
+perfmode watch enable
+reboot
+
+
+
+perfmode status        # opciones en ✔ activo
+perfmode doctor        # no debe salir ningún ✘
+perfmode ac status     # solo en portátiles: modo cable/batería activo
+
+perfmode set scheduler=max
