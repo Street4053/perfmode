@@ -11,13 +11,15 @@
 # Extras: --dry-run · export/import · autocompletado fish · modo cable/batería · doctor · vigilante (deriva y temperatura)
 #         coste (vatios) · registro/deshacer · status --json · accesos directos de escritorio
 #         modo juego (perfmode run) · perfiles con nombre · snapshots de Btrfs · benchmark
-#         planificador sched-ext (scx_lavd): solo con "set scheduler=…" o "--only scheduler"; no entra en los perfiles
+#         a petición (no entran en los perfiles): scheduler (sched-ext) · network (BBR+fq) · usbpoll · pwlatency
 #
 set -u
 
-VERSION="3.2.0"
+VERSION="3.3.0"
 STATE_FILE=/etc/perfmode/state
-OPTS=(cpu boost cstates gpu aspm pci sata nvme usb bluetooth audio wifi wireplumber scheduler)
+OPTS=(cpu boost cstates gpu aspm pci sata nvme usb bluetooth audio wifi wireplumber scheduler network usbpoll pwlatency)
+# Solo se cambian a petición ("set opcion=modo" o "--only"): no entran en los perfiles wired/saver/battery
+EXPLICIT_OPTS=(scheduler network usbpoll pwlatency)
 # Las que se pueden cambiar en caliente (nvme necesita reinicio y queda fuera del modo cable/batería)
 AC_OPTS=(cpu boost cstates gpu aspm pci sata usb bluetooth audio wifi wireplumber)
 
@@ -760,6 +762,103 @@ EOF
   return 0
 }
 
+# ───────────────────────── Opción: network (BBR + fq) ─────────────────────────
+# CachyOS ya no fuerza el control de congestión (solo trae el módulo tcp_bbr), así que aquí sí hay algo que añadir.
+# BBR actúa en el EMISOR: sirve sobre todo en equipos que sirven datos (Jellyfin, servidor de juegos, Raspberry Pi).
+NET_CC=/proc/sys/net/ipv4/tcp_congestion_control
+NET_QD=/proc/sys/net/core/default_qdisc
+NET_CONF=/etc/sysctl.d/99-perfmode-network.conf
+NET_MOD=/etc/modules-load.d/perfmode-bbr.conf
+network_avail() {
+  [[ -r $NET_CC ]] || { NA="sin soporte de control de congestión"; return 1; }
+  [[ " $(cat /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null) " == *" bbr "* ]] ||
+    modinfo tcp_bbr >/dev/null 2>&1 || { NA="el kernel no incluye tcp_bbr"; return 1; }
+}
+network_live() {
+  local cc qd c=other; cc=$(<"$NET_CC"); qd=$(<"$NET_QD")
+  [[ $cc == bbr && $qd == fq ]] && c=max
+  [[ $cc == cubic ]] && c=min
+  echo "$c|control de congestión=$cc · qdisc por defecto=$qd"
+}
+network_apply() {
+  local m=$1
+  if [[ $m == max ]]; then
+    as_root modprobe tcp_bbr >/dev/null 2>&1
+    echo tcp_bbr | write_root "$NET_MOD"
+    printf 'net.core.default_qdisc = fq\nnet.ipv4.tcp_congestion_control = bbr\n' | write_root "$NET_CONF"
+    as_root sysctl -p "$NET_CONF" >/dev/null 2>&1
+    NOTES+=("network: 'fq' se aplica a las interfaces al reiniciar o reconectar la red")
+  else
+    remove_root "$NET_CONF"; remove_root "$NET_MOD"
+    as_root sysctl --system >/dev/null 2>&1                     # reevalúa los ficheros que queden (qdisc del sistema)
+    [[ $(<"$NET_CC") == bbr ]] && sys_write cubic "$NET_CC"      # CachyOS ya no fija el control de congestión: el del kernel es cubic
+  fi
+  return 0
+}
+
+# ───────────────────────── Opción: usbpoll (sondeo del ratón USB) ─────────────────────────
+# usbhid.mousepoll=1 → sondeo a 1000 Hz. Solo cambia algo si el ratón anuncia un intervalo mayor (la mayoría de ratones
+# gaming ya usan 1 ms). Requiere reconectar el ratón y, para el arranque, un parámetro del kernel.
+UPOLL_P=/sys/module/usbhid/parameters/mousepoll
+usbpoll_avail() { [[ -r $UPOLL_P ]] || { NA="usbhid no cargado"; return 1; }; }
+usbpoll_live() {
+  local v c=other; v=$(<"$UPOLL_P")
+  case $v in 1) c=max;; 0) c=min;; esac
+  echo "$c|usbhid.mousepoll=$v (1 = 1000 Hz · 0 = el que anuncia el dispositivo)"
+}
+usbpoll_apply() {
+  if [[ $1 == max ]]; then
+    ((RUNTIME_ONLY)) || cmdline_set usbhid.mousepoll 1 || return 1
+    sys_write 1 "$UPOLL_P"
+    NOTES+=("usbpoll: desconecta y vuelve a conectar el ratón para que lo aplique")
+  else
+    ((RUNTIME_ONLY)) || cmdline_unset usbhid.mousepoll || return 1
+    sys_write 0 "$UPOLL_P"
+  fi
+}
+
+# ───────────────────────── Opción: pwlatency (PipeWire de baja latencia) ─────────────────────────
+# max = quantum 256 (≈5,3 ms a 48 kHz) en lugar de 1024 (≈21 ms), también para clientes PulseAudio.
+# Con equipos justos puede haber chasquidos: si pasa, 'perfmode set pwlatency=default'.
+pw_conf_main()  { echo "$T_HOME/.config/pipewire/pipewire.conf.d/99-perfmode-lowlatency.conf"; }
+pw_conf_pulse() { echo "$T_HOME/.config/pipewire/pipewire-pulse.conf.d/99-perfmode-lowlatency.conf"; }
+pwlatency_avail() { { have pw-metadata && [[ $T_USER != root ]]; } || { NA="sin PipeWire/usuario"; return 1; }; }
+pw_quantum() { as_user_ro pw-metadata -n settings 2>/dev/null | sed -n "s/.*key:'clock.quantum' value:'\([0-9]*\)'.*/\1/p" | tail -1; }
+pwlatency_live() {
+  local q c=other; q=$(pw_quantum)
+  [[ $q =~ ^[0-9]+$ ]] || { echo "unknown|no se pudo leer el quantum de PipeWire"; return; }
+  ((q <= 256)) && c=max
+  ((q == 1024)) && c=min
+  echo "$c|quantum=$q (256 ≈ 5,3 ms · 1024 ≈ 21 ms)"
+}
+pwlatency_apply() {
+  local f1 f2 i; f1=$(pw_conf_main); f2=$(pw_conf_pulse)
+  if [[ $1 == max ]]; then
+    as_user mkdir -p "$(dirname "$f1")" "$(dirname "$f2")"
+    as_user tee "$f1" >/dev/null <<'EOF'
+# Gestionado por perfmode: PipeWire con baja latencia
+context.properties = {
+    default.clock.quantum     = 256
+    default.clock.min-quantum = 64
+}
+EOF
+    as_user tee "$f2" >/dev/null <<'EOF'
+# Gestionado por perfmode: clientes PulseAudio con baja latencia
+pulse.properties = {
+    pulse.min.req     = 256/48000
+    pulse.default.req = 256/48000
+    pulse.min.quantum = 256/48000
+}
+EOF
+  else
+    as_user rm -f "$f1" "$f2"
+  fi
+  as_user systemctl --user restart pipewire pipewire-pulse wireplumber 2>/dev/null || { warn "pwlatency: no se pudo reiniciar PipeWire; reinicia la sesión"; return 0; }
+  ((DRY)) && return 0
+  for i in 1 2 3 4 5 6 7 8 9 10; do [[ $(pw_quantum) =~ ^[0-9]+$ ]] && break; sleep 0.5; done   # esperar a que arranque
+  return 0
+}
+
 # ───────────────────────── Descripciones ─────────────────────────
 declare -A DMAX=(
   [cpu]="governor/EPP performance (ppd: performance) + se reaplica en cada arranque"
@@ -775,7 +874,10 @@ declare -A DMAX=(
   [audio]="snd_hda_intel power_save=0"
   [wifi]="NetworkManager wifi.powersave=2 (ahorro Wi-Fi off)"
   [wireplumber]="no suspender nodos ALSA (sin delay al reproducir)"
-  [scheduler]="sched-ext: scx_lavd --performance (juegos) · solo con 'set scheduler=max', no entra en los perfiles")
+  [scheduler]="sched-ext: scx_lavd --performance (juegos) · solo a petición, no entra en los perfiles"
+  [network]="TCP BBR + qdisc fq (emisor más eficiente; útil en servidores) · solo a petición"
+  [usbpoll]="sondeo del ratón USB a 1000 Hz (usbhid.mousepoll=1) [kernel + reconectar] · solo a petición"
+  [pwlatency]="PipeWire/Pulse con quantum 256 (≈5 ms en vez de ≈21 ms) · solo a petición")
 declare -A DMIN=(
   [cpu]="ppd: power-saver / governor powersave"
   [boost]="turbo desactivado (menos calor y consumo)"
@@ -790,7 +892,10 @@ declare -A DMIN=(
   [audio]="power_save=1 + power_save_controller=Y"
   [wifi]="NetworkManager wifi.powersave=3 (ahorro Wi-Fi on)"
   [wireplumber]="suspensión estándar (~5 s)"
-  [scheduler]="sched-ext: scx_lavd --powersave · default = planificador del kernel")
+  [scheduler]="sched-ext: scx_lavd --powersave · default = planificador del kernel"
+  [network]="control de congestión del kernel (cubic) y qdisc del sistema"
+  [usbpoll]="el intervalo que anuncia cada dispositivo (valor por defecto)"
+  [pwlatency]="quantum por defecto de PipeWire (1024)")
 
 # ───────────────────────── Estado / verificación ─────────────────────────
 status_one() {
@@ -935,7 +1040,7 @@ cmd_apply() {
 
   local plan=()
   for o in "${OPTS[@]}"; do
-    [[ $o == scheduler && ,$only, != *,scheduler,* ]] && continue      # el planificador solo se cambia a petición
+    [[ " ${EXPLICIT_OPTS[*]} " == *" $o "* && ,$only, != *,$o,* ]] && continue      # solo a petición
     [[ -n $only && ,$only, != *,$o,* ]] && continue
     [[ -n $skip && ,$skip, == *,$o,* ]] && continue
     plan+=("$o=$mode")
@@ -1457,6 +1562,31 @@ doctor_kparam() {  # opción clave valor
   elif bootloader_has "$key"; then dr_warn "$o: $key=$val está en el bootloader pero no en este arranque → reinicia"
   else dr_err "$o: $key=$val no está en el bootloader. Ejecuta: perfmode set $o=max"; fi
 }
+doctor_cachyos() {
+  local sw zr v b sched rot exp n=0 d
+  echo; echo "${B}Valores de CachyOS (solo se verifican; perfmode no los cambia)${N}"
+  if ! pacman -Q cachyos-settings >/dev/null 2>&1; then dr_ok "cachyos-settings no está instalado: no hay nada que comparar"; return 0; fi
+  sw=$(cat /proc/sys/vm/swappiness 2>/dev/null); zr=$(swapon --noheadings --show=NAME 2>/dev/null | grep -c zram)
+  if [[ $sw == 100 ]] || { ((zr > 0)) && [[ $sw == 150 ]]; }; then dr_ok "vm.swappiness=$sw (100; 150 con zram)"
+  else dr_warn "vm.swappiness=$sw: CachyOS usa 100 (150 con zram)"; fi
+  ((zr > 0)) && dr_ok "swap en zram activo" || dr_warn "no hay swap en zram (CachyOS lo configura por defecto)"
+  for v in vm.vfs_cache_pressure=50 vm.dirty_bytes=268435456 vm.dirty_background_bytes=67108864 vm.page-cluster=0; do
+    b=$(cat "/proc/sys/vm/$(echo "${v%%=*}" | sed 's/^vm\.//')" 2>/dev/null | head -1)
+    [[ -z $b ]] && continue
+    if [[ $b == "${v#*=}" ]]; then n=$((n+1)); else dr_warn "${v%%=*}=$b: CachyOS usa ${v#*=} (¿otro fichero de sysctl lo cambia?)"; fi
+  done
+  ((n == 4)) && dr_ok "memoria: vfs_cache_pressure, dirty_* y page-cluster como en CachyOS"
+  n=0
+  for d in /sys/block/sd* /sys/block/nvme* /sys/block/mmcblk*; do
+    [[ -r $d/queue/scheduler ]] || continue
+    sched=$(grep -o '\[[^]]*\]' "$d/queue/scheduler" | tr -d '[]'); rot=$(cat "$d/queue/rotational" 2>/dev/null)
+    case ${d##*/} in nvme*) exp=kyber;; *) [[ $rot == 1 ]] && exp=bfq || exp=mq-deadline;; esac
+    if [[ $sched == "$exp" ]]; then n=$((n+1)); else dr_warn "${d##*/}: planificador de E/S '$sched'; CachyOS asigna '$exp'"; fi
+  done
+  ((n)) && dr_ok "planificador de E/S correcto en $n disco(s) (bfq HDD · mq-deadline SATA SSD · kyber NVMe)"
+  return 0
+}
+
 cmd_doctor() {
   local u o conf live detail line n=0 failed l
   DR_E=0; DR_W=0
@@ -1520,6 +1650,8 @@ cmd_doctor() {
   if [[ $(findmnt -no FSTYPE / 2>/dev/null) == btrfs ]] && ! snap_available; then
     dr_warn "tu sistema usa Btrfs pero snapper no está configurado para /: no habrá snapshots antes de los cambios"
   fi
+
+  doctor_cachyos
 
   echo; echo "${B}Dependencias opcionales${N}"
   n=0
@@ -2431,8 +2563,8 @@ Global: -n / --dry-run  simula cualquier comando sin cambiar nada · -y / --yes 
 
 Opciones: ${OPTS[*]}
 Modos:    max | min | default
-Nota:     'scheduler' (sched-ext, scx_lavd) no entra en los perfiles: se cambia con
-          'perfmode set scheduler=max' (juegos) / 'scheduler=min' (ahorro) / 'scheduler=default'
+Nota:     scheduler, network, usbpoll y pwlatency NO entran en los perfiles: se cambian a petición
+          (p. ej. 'perfmode set scheduler=max network=max' o 'apply wired --only pwlatency')
 EOF
 }
 
