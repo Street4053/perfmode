@@ -15,7 +15,7 @@
 #
 set -u
 
-VERSION="3.3.0"
+VERSION="3.3.1"
 STATE_FILE=/etc/perfmode/state
 OPTS=(cpu boost cstates gpu aspm pci sata nvme usb bluetooth audio wifi wireplumber scheduler network usbpoll pwlatency)
 # Solo se cambian a petición ("set opcion=modo" o "--only"): no entran en los perfiles wired/saver/battery
@@ -1562,20 +1562,29 @@ doctor_kparam() {  # opción clave valor
   elif bootloader_has "$key"; then dr_warn "$o: $key=$val está en el bootloader pero no en este arranque → reinicia"
   else dr_err "$o: $key=$val no está en el bootloader. Ejecuta: perfmode set $o=max"; fi
 }
+PROC_SYS=/proc/sys
 doctor_cachyos() {
-  local sw zr v b sched rot exp n=0 d
+  local f=/usr/lib/sysctl.d/70-cachyos-settings.conf line k v path live other n=0 bad=0 zr sched rot exp d
   echo; echo "${B}Valores de CachyOS (solo se verifican; perfmode no los cambia)${N}"
-  if ! pacman -Q cachyos-settings >/dev/null 2>&1; then dr_ok "cachyos-settings no está instalado: no hay nada que comparar"; return 0; fi
-  sw=$(cat /proc/sys/vm/swappiness 2>/dev/null); zr=$(swapon --noheadings --show=NAME 2>/dev/null | grep -c zram)
-  if [[ $sw == 100 ]] || { ((zr > 0)) && [[ $sw == 150 ]]; }; then dr_ok "vm.swappiness=$sw (100; 150 con zram)"
-  else dr_warn "vm.swappiness=$sw: CachyOS usa 100 (150 con zram)"; fi
+  if ! pacman -Q cachyos-settings >/dev/null 2>&1 || [[ ! -r $f ]]; then dr_ok "cachyos-settings no está instalado: no hay nada que comparar"; return 0; fi
+  zr=$(swapon --noheadings --show=NAME 2>/dev/null | grep -c zram)
   ((zr > 0)) && dr_ok "swap en zram activo" || dr_warn "no hay swap en zram (CachyOS lo configura por defecto)"
-  for v in vm.vfs_cache_pressure=50 vm.dirty_bytes=268435456 vm.dirty_background_bytes=67108864 vm.page-cluster=0; do
-    b=$(cat "/proc/sys/vm/$(echo "${v%%=*}" | sed 's/^vm\.//')" 2>/dev/null | head -1)
-    [[ -z $b ]] && continue
-    if [[ $b == "${v#*=}" ]]; then n=$((n+1)); else dr_warn "${v%%=*}=$b: CachyOS usa ${v#*=} (¿otro fichero de sysctl lo cambia?)"; fi
-  done
-  ((n == 4)) && dr_ok "memoria: vfs_cache_pressure, dirty_* y page-cluster como en CachyOS"
+  # Se compara con lo que dice el cachyos-settings instalado, no con valores fijos (cambian entre versiones)
+  while IFS= read -r line; do
+    line=${line%%#*}; [[ $line == *=* ]] || continue
+    k=$(printf '%s' "${line%%=*}" | tr -d ' \t'); v=$(printf '%s' "${line#*=}" | tr -d ' \t')
+    [[ $k == vm.* ]] || continue
+    path=$PROC_SYS/${k//./\/}; [[ -r $path ]] || continue
+    live=$(tr -s '[:space:]' ' ' <"$path" | sed 's/ $//')
+    if [[ $live == "$v" ]] || { [[ $k == vm.swappiness && $live == 150 ]] && ((zr > 0)); }; then n=$((n+1)); continue; fi
+    bad=$((bad+1))
+    other=$(grep -l -E "^[[:space:]]*${k//./\\.}[[:space:]]*=" /etc/sysctl.d/*.conf /run/sysctl.d/*.conf /usr/lib/sysctl.d/*.conf 2>/dev/null | grep -v "$f" | paste -sd' ')
+    dr_warn "$k=$live; el cachyos-settings instalado fija $v${other:+ · también lo define: $other}"
+    if [[ $k == vm.dirty_bytes || $k == vm.dirty_background_bytes ]] && [[ $live == 0 ]]; then
+      dr_warn "  (con valor 0 el kernel usa vm.dirty_ratio / dirty_background_ratio en su lugar: algo los escribió después)"
+    fi
+  done <"$f"
+  ((n > 0 && bad == 0)) && dr_ok "memoria: los $n valores vm.* coinciden con el cachyos-settings instalado"
   n=0
   for d in /sys/block/sd* /sys/block/nvme* /sys/block/mmcblk*; do
     [[ -r $d/queue/scheduler ]] || continue
@@ -1687,19 +1696,25 @@ ensure_bin() {
 }
 
 watch_temps() {   # imprime "cpu gpu" en °C (0 = sin sensor)
-  local cpu=0 gpu=0 f t v n
+  local cpu=0 gpu=0 f t v n out
   for f in /sys/class/hwmon/hwmon*; do
     n=$(cat "$f/name" 2>/dev/null)
-    case $n in k10temp|coretemp|zenpower)
-      for t in "$f"/temp*_input; do
-        [[ -r $t ]] || continue
-        v=$(( $(<"$t") / 1000 )); ((v > cpu)) && cpu=$v
-      done;;
+    case $n in
+      k10temp|coretemp|zenpower)
+        for t in "$f"/temp*_input; do
+          [[ -r $t ]] || continue
+          v=$(( $(<"$t") / 1000 )); ((v > cpu)) && cpu=$v
+        done;;
+      amdgpu)
+        [[ -r $f/temp1_input ]] && { v=$(( $(<"$f/temp1_input") / 1000 )); ((v > gpu)) && gpu=$v; };;
     esac
   done
   if have nvidia-smi; then
-    gpu=$(nvidia-smi --query-gpu=temperature.gpu --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ')
-    [[ $gpu =~ ^[0-9]+$ ]] || gpu=0
+    out=$(nvidia-smi --query-gpu=temperature.gpu --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ')
+    if ! [[ $out =~ ^[0-9]+$ ]]; then      # respaldo: salida larga de nvidia-smi
+      out=$(nvidia-smi -q -d TEMPERATURE 2>/dev/null | sed -n 's/^ *GPU Current Temp *: *\([0-9]*\).*/\1/p' | head -1)
+    fi
+    [[ $out =~ ^[0-9]+$ ]] && ((out > gpu)) && gpu=$out
   fi
   echo "$cpu $gpu"
 }
