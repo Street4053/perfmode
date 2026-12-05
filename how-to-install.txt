@@ -1,10 +1,13 @@
 sudo install -m755 ~/Descargas/perfmode /usr/local/bin/perfmode
 perfmode completions install
-perfmode clean-legacy manuales antiguos
+perfmode clean-legacy
 perfmode apply wired --dry-run
-perfmode apply wired
 perfmode harden on
 perfmode watch enable
+perfmode set scheduler=max
+perfmode set pwlatency=max
+perfmode set network=max
+perfmode set usbpoll=max
 reboot
 
 perfmode set scheduler=max
