@@ -8,9 +8,7 @@ perfmode set scheduler=max
 perfmode set pwlatency=max
 perfmode set network=max
 perfmode set usbpoll=max
-reboot
-
-perfmode set scheduler=max
+reboots
 
 perfmode status
 perfmode doctor
